@@ -1,5 +1,5 @@
 import os
-import sys
+from golemcpp.golem import directory_origin_record
 from golemcpp.golem import helpers
 import json
 from golemcpp.golem.definition import Definition
@@ -7,36 +7,8 @@ from golemcpp.golem.configuration import Configuration
 from golemcpp.golem.condition_expression import ConditionExpression
 from golemcpp.golem.template import Template
 from golemcpp.golem.dependency import Dependency
-from golemcpp.golem.dependency import SOURCE_MEMBERS
 from golemcpp.golem.package import Package
 from golemcpp.golem.helpers import *
-from waflib import Logs
-import copy
-
-# The members used when working out a resolution (the source, and the asked version).
-# A cached entry differing in any of them was resolved from a different request.
-#
-# Compare the requests, not the resolved counterparts.
-STALENESS_MEMBERS = SOURCE_MEMBERS + ("version", "version_regex")
-
-
-def is_stale_for(cached, dependency) -> bool:
-    """Was a cached entry resolved from a different request?"""
-    return any(
-        getattr(cached, member) != getattr(dependency, member)
-        for member in STALENESS_MEMBERS
-    )
-
-
-def resolution_key(dependency):
-    """
-    What a resolution is looked up by; source and version.
-
-    `version_regex` belongs in it because it filters the candidate tags before
-    the range is matched, therefore two requests differing only in it can land
-    on different revisions.
-    """
-    return (dependency.resolved.locator, dependency.version, dependency.version_regex)
 
 
 class Project:
@@ -65,146 +37,12 @@ class Project:
 
         self.project_dir = project_dir
 
+        # The directory this project came from, which is this one unless it was copied
+        # into the cache.
+        self.origin_dir = directory_origin_record.get_original_directory(project_dir)
+
     def __str__(self):
         return helpers.print_obj(self)
-
-    def resolve(self, global_config_file, dependencies_to_keep):
-        cached_dependencies = []
-
-        if global_config_file and os.path.exists(global_config_file):
-            cache = None
-            with open(global_config_file, "r") as fp:
-                cache = json.load(fp)
-            cached_dependencies = Dependency.load_cache(cache=cache)
-
-        for dependency in self.deps:
-            is_dependency_to_keep = False
-            for dependency_to_keep in dependencies_to_keep:
-                if resolution_key(dependency) == resolution_key(dependency_to_keep):
-                    dependency.resolved = dependency_to_keep.resolved
-                    is_dependency_to_keep = True
-                    break
-
-            cached_deps = [
-                dep
-                for dep in cached_dependencies
-                if resolution_key(dep) == resolution_key(dependency)
-            ]
-            if not cached_deps:
-                if not is_dependency_to_keep:
-                    Logs.debug(
-                        "Querying Git for {} at {}".format(
-                            dependency.version, dependency.resolved.locator
-                        )
-                    )
-                    dependency.resolve()
-
-                cached_dep = copy.deepcopy(dependency)
-                cached_dependencies.append(cached_dep)
-            else:
-                dependency.resolved = cached_deps[0].resolved
-
-            Logs.debug(
-                "Found {}: {} -> {} ({})".format(
-                    dependency.get_display_name(),
-                    dependency.version,
-                    dependency.resolved.version.reference,
-                    dependency.resolved.version.revision,
-                )
-            )
-
-        for dependency in cached_dependencies:
-            dependency.name = None
-
-        if global_config_file:
-            cache = Dependency.save_cache(cached_dependencies)
-            with open(global_config_file, "w") as fp:
-                json.dump(cache, fp, indent=4)
-
-    def record_recipes(self, global_config_file):
-        """
-        Write into the shared cache which recipes served this project's dependencies.
-
-        Reloaded rather than saved from what this project holds. Because every
-        sub-invocation appends to the same file, and writing a stale list back would
-        drop what they added.
-
-        This constitutes the second write on all_dependencies.json, and the reasons
-        it stays:
-
-        - Only the recipe chain can be known from here: everything else can be known
-          at the first write, and a chain only becomes knowable once the source is
-          on disk, since a dependency shipping its own project file needs no recipe.
-        - A single write would cost a fetch pass: every dependency would have to be
-          cloned before writing the file to be able to determine the recipe chain.
-          But the file's promise is to be incomplete for the whole run anyway, since
-          a child appends what its own dependencies resolve to and no parent knows
-          those in advance.
-        - No reader needs the chain: a child adopts an entry's `resolved` wholesale
-          to skip a git query, and nothing acts on `recipe`. A dependency the child
-          fetches gets its chain from its own cookbook stack, which the parent's cannot
-          stand in for.
-        - One effect leaks out: `make_dependencies_slug` digests the whole of
-          `resolved`, so `bin-<slug>` moves once a chain is settled. The fix there
-          narrows the slug to what identifies the artifacts, which a single write
-          here would leave untouched.
-        """
-        if not global_config_file or not os.path.exists(global_config_file):
-            return
-
-        with open(global_config_file, "r") as fp:
-            cache = json.load(fp)
-
-        cached_dependencies = Dependency.load_cache(cache=cache)
-        # An entry there is identified by the request it answers, the way
-        # resolve matches one. Never by name: save_cache nulls those.
-        resolved = {
-            resolution_key(dependency): dependency.resolved
-            for dependency in self.deps
-            if dependency.resolved.recipe
-        }
-
-        for cached in cached_dependencies:
-            key = resolution_key(cached)
-            if key in resolved:
-                cached.resolved = resolved[key]
-
-        with open(global_config_file, "w") as fp:
-            json.dump(Dependency.save_cache(cached_dependencies), fp, indent=4)
-
-    def deps_resolve_json(self):
-        return Dependency.save_cache(dependencies=self.deps)
-
-    def deps_load_json(self, cache):
-        cached_dependencies = Dependency.load_cache(cache=cache)
-
-        for i, dependency in enumerate(self.deps):
-            for cached_dependency in cached_dependencies:
-                # No need to match by name if the goals it only to update a dependency's
-                # resolved members by the ones from a dependency that matches what's
-                # asked for. E.g. source, revision, etc.
-                if is_stale_for(cached_dependency, dependency):
-                    continue
-
-                print(
-                    "{}: {} -> {} ({})".format(
-                        dependency.get_display_name(),
-                        cached_dependency.version,
-                        cached_dependency.resolved.version.reference,
-                        cached_dependency.resolved.version.revision,
-                    )
-                )
-                self.deps[i].resolved = cached_dependency.resolved
-                break
-            # A copied directory has no version to have cached, so saying so about
-            # one would report a failure that cannot happen.
-            if (
-                not self.deps[i].resolved.version
-                and not dependency.is_non_git_directory()
-            ):
-                print("{} : no cached version".format(dependency.get_display_name()))
-
-        sys.stdout.flush()
 
     def definition(
         self,
@@ -365,7 +203,7 @@ class Project:
 
     def dependency(self, **kwargs):
         dep = Dependency(**kwargs)
-        dep.update_source(self.project_dir, identity_allowed=True)
+        dep.update_source(self.origin_dir, identity_allowed=True)
         self.deps.append(dep)
         return dep
 
@@ -412,7 +250,7 @@ class Project:
                     # golemfile: a `location` reaches this path too, and left
                     # unresolved it would name a source no reader looks at.
                     dependency = Dependency.unserialize_from_json(json_obj)
-                    dependency.update_source(project_dir, identity_allowed=True)
+                    dependency.update_source(project.origin_dir, identity_allowed=True)
                     project.deps.append(dependency)
             elif key == "targets":
                 for json_obj in value:

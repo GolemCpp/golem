@@ -7,6 +7,7 @@ import json
 from waflib.Tools import msvc
 
 from golemcpp.golem.resource_manager import ResourceManager
+from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem.resolved_version import ResolvedVersion
 from golemcpp.golem import safe_part
 from golemcpp.golem import (
@@ -917,9 +918,11 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
     context.resolved_overrides = "/tmp/overrides.json"
     context.get_dep_location = lambda dep: "/tmp/dep-export"
     context.get_dep_build_location = lambda dep: "/tmp/repo/build"
-    context.get_global_dependencies_configuration_file = (
-        lambda: "/tmp/global-dependencies.json"
+    context.make_requested_build_for = lambda dep: SimpleNamespace(id="deadbeef")
+    context.get_pending_lock_path = (
+        lambda: "/tmp/build/golem/asked/golemfile.lock.pending"
     )
+    context.get_resolve_directory = lambda: "/tmp/build/golem/resolve"
     context.get_only_update_dependencies_regex = lambda: ""
     # The cache options forwarded to the dependency sub-build are the flags the
     # settings spell, so the sub-build reaches the same caches with the same layout.
@@ -963,6 +966,15 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
     assert "--runtime-link=shared" in calls[0]
     assert "--runtime-variant=release" in calls[0]
     assert "--runtime=shared" not in calls[0]
+    # A resolve stands in a scratch of the root's, named by the ask's id, reads
+    # the lock as the walk has it so far, and exports nothing: --export is a
+    # switch for the build, carried along with the options configure persists.
+    assert "--build-dir=/tmp/build/golem/resolve/deadbeef" in calls[0]
+    assert "--lock=/tmp/build/golem/asked/golemfile.lock.pending" in calls[0]
+    assert "--export" in calls[0]
+    assert not any(arg.startswith("--export=") for arg in calls[0])
+    assert not any(arg.startswith("--resolved-dependencies") for arg in calls[0])
+    assert not any(arg.startswith("--global-dependencies") for arg in calls[0])
     # Path minimization settings are forwarded to the dependency sub-build so it
     # resolves cache paths with the same layout as the parent.
     assert "--cache-directory={}".format(cache_dir) in calls[0]
@@ -978,24 +990,35 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
     )
 
 
-def test_run_dep_command_refuses_a_read_only_cache_location(monkeypatch):
-    # The command builds into the dependency's cache root, so a location that
-    # forbids writing is refused before anything runs.
+def test_a_miss_refuses_a_read_only_cache_location(monkeypatch):
+    # A build writes into the dependency's cache root, so a miss on a location
+    # that forbids writing is refused before anything runs. A resolve writes
+    # nothing there and is not refused.
     context = make_runtime_context(runtime_variant="release")
-    monkeypatch.setattr(golem_context.Logs, "info", lambda *args, **kwargs: None)
+    context.deps_resolve = False
+    context.get_dep_cached_resource = lambda dep: SimpleNamespace(
+        is_read_only=True, cache_root="/shared/cache"
+    )
+    context.read_dep_export_manifest = lambda dep: None
+    context.find_what_the_manifest_is_missing = lambda dep, manifest: "everything"
+    context.get_dep_include_location = lambda dep: "/nowhere/include"
+    monkeypatch.setattr(golem_context.Logs, "warn", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         helpers,
         "run_task",
         lambda *args, **kwargs: pytest.fail("ran a command from a read-only cache"),
     )
-    stub_dependency_manager(
-        monkeypatch, context, is_read_only=True, cache_root="/shared/cache"
+    dep = SimpleNamespace(
+        name="demo",
+        get_display_name=lambda: "demo",
+        resolve=lambda: None,
+        is_non_git_directory=lambda: False,
+        imports=[],
+        targets=[],
     )
 
     with pytest.raises(RuntimeError, match="read-only cache location /shared/cache"):
-        context.run_dep_command(
-            dep=Dependency(name="demo", version="1.0.0"), command="build"
-        )
+        context.dep_command(config=None, dep=dep, command="build", enable_env=True)
 
 
 def test_run_dep_command_refreshes_the_repository_only_when_building(monkeypatch):
@@ -1011,7 +1034,9 @@ def test_run_dep_command_refreshes_the_repository_only_when_building(monkeypatch
         context.resolved_overrides = "/tmp/overrides.json"
         context.get_dep_location = lambda dep: "/tmp/dep-export"
         context.get_dep_build_location = lambda dep: "/tmp/repo/build"
-        context.get_global_dependencies_configuration_file = lambda: "/tmp/global.json"
+        context.make_requested_build_for = lambda dep: SimpleNamespace(id="deadbeef")
+        context.get_pending_lock_path = lambda: "/tmp/lock.pending"
+        context.get_resolve_directory = lambda: "/tmp/resolve"
         context.get_only_update_dependencies_regex = lambda: ""
         context.settings = get_settings(
             project_dir=absolute_path("tmp", "project"),
@@ -2308,6 +2333,42 @@ def declare_dependency(**fields):
     return dependency
 
 
+def make_lock_path_context(*, is_root):
+    """A context answering only where its lock and its pending lock go."""
+    context = Context.__new__(Context)
+    context.get_project_dir = lambda: absolute_path("proj")
+    context.make_golem_path = lambda path: os.path.join(
+        absolute_path("proj", "build", "golem"), path
+    )
+    context.is_root_project = lambda: is_root
+    return context
+
+
+def test_the_root_lock_sits_at_the_project_root():
+    context = make_lock_path_context(is_root=True)
+
+    assert context.get_lock_path() == absolute_path("proj", "golemfile.lock")
+
+
+def test_a_dependency_reads_the_lock_its_consumer_wrote_under_its_build_directory():
+    # The project directory a dependency stands in is a cache resource, which
+    # only a fetch writes to.
+    context = make_lock_path_context(is_root=False)
+
+    assert context.get_lock_path() == absolute_path(
+        "proj", "build", "golem", "asked", "golemfile.lock"
+    )
+
+
+def test_the_pending_lock_stays_under_the_build_directory():
+    # Scratch of a walk, wherever the lock it becomes is written.
+    context = make_lock_path_context(is_root=True)
+
+    assert context.get_pending_lock_path() == absolute_path(
+        "proj", "build", "golem", "asked", "golemfile.lock.pending"
+    )
+
+
 def test_two_declarations_coming_to_one_invocation_are_one_key():
     # What tells one sub-invocation from another is the source, how it is built
     # and what is asked of it -- never the local name.
@@ -2332,6 +2393,7 @@ def make_implying_context(project_dir, *dependencies):
     """A context that can imply a dependency from a reference."""
     context = make_dependency_context(*dependencies)
     context.project.project_dir = str(project_dir)
+    context.project.origin_dir = str(project_dir)
     context.get_project_dir = lambda: str(project_dir)
     return context
 
@@ -2487,3 +2549,70 @@ def test_a_child_configure_refuses_a_toolchain_its_parent_did_not_find(tmp_path)
     message = str(refusal.value)
     assert "/cache/@zlib/source" in message
     assert "clang-17.0.1 here, gcc-15.2.0 for the parent" in message
+
+
+SETTLED_REVISION = "65ee68451d8eb2b5f3a30b410476ab83deb3289b"
+
+
+def make_settling_context():
+    """A context answering only how a dependency is settled on a resolution."""
+    return Context.__new__(Context)
+
+
+def make_answer(reference="v3.12.0", revision=SETTLED_REVISION):
+    """What an earlier resolve in the tree landed on, as a lock entry holds it."""
+    return BuildResolution(
+        version=ResolvedVersion(reference=reference, revision=revision)
+    )
+
+
+def test_a_request_already_answered_is_not_resolved_again(monkeypatch):
+    # An ancestor or an earlier sibling asked the same source at the same
+    # version: the answer is adopted, and Git is not asked again.
+    dependency = declare_dependency(
+        name="json", repository="https://host/json.git", version="^3.0.0"
+    )
+    queried = []
+    monkeypatch.setattr(Dependency, "resolve", lambda self: queried.append(self.name))
+
+    make_settling_context().settle_dependency(
+        dependency, make_answer(), allow_resolve=True
+    )
+
+    assert queried == []
+    assert dependency.resolved.version.reference == "v3.12.0"
+    assert dependency.resolved.version.revision == SETTLED_REVISION
+
+
+def test_a_request_nobody_answered_is_resolved(monkeypatch):
+    dependency = declare_dependency(
+        name="json", repository="https://host/json.git", version="^3.0.0"
+    )
+    queried = []
+    monkeypatch.setattr(Dependency, "resolve", lambda self: queried.append(self.name))
+
+    make_settling_context().settle_dependency(dependency, None, allow_resolve=True)
+
+    assert queried == ["json"]
+
+
+def test_a_request_the_lock_does_not_answer_stays_unresolved(monkeypatch):
+    # What a build does with a declaration its lock never saw: nothing, so
+    # `get_dep_build_location` is the one refusing it.
+    dependency = declare_dependency(
+        name="json", repository="https://host/json.git", version="^3.0.0"
+    )
+    queried = []
+    monkeypatch.setattr(Dependency, "resolve", lambda self: queried.append(self.name))
+    # The miss goes to Logs.info whatever the caller reports with, since a build
+    # has to see it.
+    reported = []
+    monkeypatch.setattr(
+        golem_context.Logs, "info", lambda message: reported.append(message)
+    )
+
+    make_settling_context().settle_dependency(dependency, None)
+
+    assert queried == []
+    assert not dependency.resolved.version
+    assert reported == ["json: not in the lock"]

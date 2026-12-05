@@ -6,7 +6,7 @@ Start a [clean session](#start-a-clean-session) to run commands, if needed.
 
 To showcase how `overrides.json` work, we suggest you to build this project without and with it.
 
-And each time, have a look at `dependencies.json` created by Golem at the root of the repository. It contains a flat list of all the dependencies needed by the project once resolved `golem resolve`.
+And each time, have a look at `golemfile.lock`, the lock `golem resolve` writes at the root of the project. It holds every dependency of the project, what each one asked and what it resolved to. [../lock](../lock) is the example about that file.
 
 Currently, `overrides.json` is forcing the JSON library to `3.10.0`, while the `golemfile.py` is asking for `^3.0.0`.
 
@@ -19,7 +19,7 @@ golem dependencies
 golem build
 ```
 
-In `dependencies.json`, the JSON library is resolved to `3.12.0`, latest available version today when resolving `^3.0.0`.
+In the lock, the JSON library is resolved to `3.12.0`, latest available version today when resolving `^3.0.0`.
 
 ### With overrides.json
 
@@ -30,7 +30,7 @@ golem dependencies
 golem build
 ```
 
-In `dependencies.json`, the JSON library is resolved to `3.10.0`, exacly the version forced by `overrides.json`.
+In the lock, the JSON library is resolved to `3.10.0`, exactly the version forced by `overrides.json`. `overrides.json` beside the lock records what did it.
 
 ## Start a clean session
 

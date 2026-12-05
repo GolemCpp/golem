@@ -1,13 +1,13 @@
 """
 `golemfile.lock`: what a project's dependencies resolved to.
 
-A reader of this file must find the section whose `resolved_for` matches the context
-it stands in.
+A reader of this file must find the lock whose `resolved_for` matches its current
+context (e.g. platform, link settings, etc.).
 
-The file holds `version` and `locks`, one lock section per context the project was
-resolved under, a build directory's holds one.
+The file holds `version` and `locks`, one lock per context the project was resolved
+under. So *the lock file* is this file, and *a lock* is one context's worth of it.
 
-A section contains:
+A lock contains:
 
 - `resolved_for`: the values every `when(...)` in the tree was evaluated against, and
   only the fields some condition tested.
@@ -52,12 +52,14 @@ import json
 import os
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 
+from golemcpp.golem import condition
+from golemcpp.golem import safe_part
 from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem.requested_build import RequestedBuild
 
-# The name a lock carries wherever it is found: under a build directory, and at a project
-# root once committed.
+# The name a lock carries, wherever it is found.
 LOCK_FILENAME = "golemfile.lock"
 
 # Bumped whenever the shape changes.
@@ -76,6 +78,20 @@ class LockEntry:
     @property
     def id(self) -> str:
         return self.request.id
+
+    def make_context(self, context: dict) -> dict:
+        """
+        Make the context that the dependency's own resolve used.
+
+        `context` only holds the values every `when(...)` is evaluated against, as
+        `condition.make_context_values` builds them. But a request on a dependency can
+        change some.
+        """
+        own_context = dict(context)
+        for name in condition.ASKED_FIELDS:
+            if getattr(self.request, name):
+                own_context[name] = getattr(self.request, name)
+        return own_context
 
     def to_dict(self) -> dict:
         recorded = {"id": self.id}
@@ -109,7 +125,7 @@ class LockEntry:
 
 @dataclass
 class Lock:
-    """A lock resolved for a certain context, a section in the file."""
+    """What a project's dependencies resolved to under one context."""
 
     # Only the fields some `when(...)` in the tree tested.
     # A field absent here matches any value.
@@ -120,7 +136,7 @@ class Lock:
 
     def matches(self, context: dict) -> bool:
         """
-        Check whether this section was resolved for `context`.
+        Check whether this lock was resolved for `context`.
 
         Every field it names must be equal. A field it does not name matches anything.
         """
@@ -130,7 +146,7 @@ class Lock:
         )
 
     def disagreements(self, context: dict) -> list:
-        """List the fields on which this section and `context` differ, by name."""
+        """List the fields on which this lock and `context` differ, by name."""
         return [
             (name, value, context.get(name))
             for name, value in self.resolved_for.items()
@@ -155,16 +171,22 @@ class Lock:
             pending.extend(self.entries[entry_id].dependencies)
         return seen
 
-    def subtree(self, entry_id: str) -> "Lock":
+    def subtree(self, entry_id: str, context: dict) -> "Lock":
         """
-        Extract the lock of the project an entry names.
+        Extract the lock of the project for the given entry.
 
-        It extracts the entry's dependencies as the root's, and everything reachable
-        below it. A parent writes it under that dependency's build directory.
+        It allows the project's lock to be self-sufficient, to compose from it any lock
+        needed to build the dependencies below.
+
+        It extracts the entry's dependencies and everything reachable below it, and
+        composes the context (`resolved_for`) the entry's own resolve met.
         """
         entry = self.entries[entry_id]
+        dependency_context = entry.make_context(context)
         return Lock(
-            resolved_for=dict(self.resolved_for),
+            resolved_for={
+                name: dependency_context[name] for name in entry.resolved.conditioned_on
+            },
             dependencies=entry.dependencies,
             entries={
                 reached: self.entries[reached]
@@ -172,11 +194,65 @@ class Lock:
             },
         )
 
+    def settle_resolved_for(self, context: dict, conditioned_on) -> None:
+        """
+        Record the effective conditions met for this lock, given the context values.
+
+        The fields are the ones the project is conditioned on and the ones its
+        dependencies reported.
+        """
+        names = set(conditioned_on)
+        for entry_id in self.dependencies:
+            names |= set(self.entries[entry_id].resolved.conditioned_on)
+        self.resolved_for = {name: context[name] for name in sorted(names)}
+
+    def settle_built(self, entry_id: str, record) -> None:
+        """
+        Name the build directory of an entry by digesting the record of what it was
+        asked.
+
+        The record is digested canonically, so the same one written in another order
+        names one build.
+        """
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        self.entries[entry_id] = replace(
+            self.entries[entry_id], built=safe_part.digest(canonical)
+        )
+
+    def make_asked_record(self, entry_id: str, context: dict, overrides) -> dict:
+        """
+        Make a record of what's asked on the dependency we are resolving.
+
+        It represents what the parent project writes under the dependency's build
+        directory, but in canonical form.
+
+        This carries all of what's asked on the dependency that the slug in the cache
+        doesn't carry. It is meant to complement the slug for the last, most specific,
+        bits of what's asked.
+        """
+        entry = self.entries[entry_id]
+        return {
+            "configuration": entry.request.configuration,
+            "options": entry.request.options,
+            "lock": Lockfile(locks=[self.subtree(entry_id, context)]).to_dict(),
+            "overrides": overrides,
+        }
+
+    def settle_built_entries(self, context: dict, overrides) -> None:
+        """
+        Compute the name the build directory of every entry, leaves first.
+
+        A record carries the `built` of what the build was linked against, therefore
+        a leaf is named before whatever asks for it.
+        """
+        for entry_id in reversed(self.reachable(self.dependencies)):
+            self.settle_built(
+                entry_id, self.make_asked_record(entry_id, context, overrides)
+            )
+
     def merge(self, other: "Lock") -> None:
         """
-        Fold a dependency's lock into this one.
-
-        The entries join, and the fields its conditions tested join `resolved_for`.
+        Fold a dependency's lock into this one, by joining the entries.
 
         Two entries with one id are one entry.
 
@@ -194,15 +270,17 @@ class Lock:
             held = by_key.get(entry.request.resolution_key)
             if held is not None and held.resolved != entry.resolved:
                 raise ValueError(
-                    "{} resolved twice, to {} and to {}".format(
+                    "'{}' resolved twice, to {} and to {}.\n"
+                    "Hint: two requests written the same way are one request. A "
+                    "relative path is written against the project declaring it, "
+                    "therefore two projects under two parents may write one path "
+                    "and name two sources.".format(
                         entry.request.location,
-                        held.resolved.version.revision,
-                        entry.resolved.version.revision,
+                        held.resolved.describe(),
+                        entry.resolved.describe(),
                     )
                 )
             self.entries.setdefault(entry.id, entry)
-        for name, value in other.resolved_for.items():
-            self.resolved_for.setdefault(name, value)
 
     def to_dict(self) -> dict:
         return {
@@ -227,23 +305,23 @@ class Lockfile:
     version: int = LOCK_VERSION
     locks: list = field(default_factory=list)
 
-    def section_for(self, context: dict):
-        """Find the section resolved for `context`, None when none was."""
+    def lock_for(self, context: dict):
+        """Find the lock resolved for `context`, None when none was."""
         for lock in self.locks:
             if lock.matches(context):
                 return lock
         return None
 
-    def record(self, lock: Lock) -> None:
-        """
-        Keep a section, in place of the one of its own context, append otherwise.
+    def forget(self, context: dict) -> None:
+        """Drop every lock matching the context."""
+        self.locks = [held for held in self.locks if not held.matches(context)]
 
-        So a resolve reproducing a known context replaces it.
+    def record(self, lock: Lock, context: dict) -> None:
         """
-        for index, held in enumerate(self.locks):
-            if held.resolved_for == lock.resolved_for:
-                self.locks[index] = lock
-                return
+        Record the lock for the given context in place of any existing lock claiming
+        the same context.
+        """
+        self.forget(context)
         self.locks.append(lock)
 
     def to_dict(self) -> dict:

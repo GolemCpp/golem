@@ -172,6 +172,16 @@ class ExportedConfiguration(object):
 
         conf_file = ExportedConfiguration(project=project, configuration=configuration)
 
+        # A consumer folds these dependencies into its own and looks each one up in its
+        # lock by the exact ask, link settings included.
+        #
+        # Written effective rather than as declared, which means setting on them what the
+        # build asked for, regarding the link settings, the variant, etc.
+        conf_file.dependencies = [
+            context.make_dependency_effective(dependency)
+            for dependency in conf_file.dependencies
+        ]
+
         conf_file.configuration.artifacts_dev = context.make_cache_dir_paths(
             conf_file.configuration.artifacts_dev
         )

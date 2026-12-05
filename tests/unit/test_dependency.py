@@ -587,3 +587,17 @@ def test_an_implied_dependency_answers_to_the_whole_reference():
     assert implied.is_referred_to_by(refer("@boost#^1.87.0"))
     assert not implied.is_referred_to_by(refer("@boost"))
     assert not implied.is_referred_to_by(refer("@boost#^1.80.0"))
+
+
+def test_what_a_dependency_landed_on_is_reported_in_one_line():
+    dependency = declared(
+        name="json", repository="https://host/json.git", version="^3.0.0"
+    )
+    dependency.resolved = dependency.resolved.settle_version(
+        ResolvedVersion(reference="v3.12.0", revision=STUB_REVISION)
+    )
+    reported = []
+
+    dependency.report_resolution(reported.append)
+
+    assert reported == ["json: ^3.0.0 -> v3.12.0 ({})".format(STUB_REVISION)]

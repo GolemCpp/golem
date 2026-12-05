@@ -1,7 +1,7 @@
 """
 What a project asks of a dependency.
 
-The source and the version in one field, `location`, spelled the way a configured
+The source and the version in one field, `location`, composed the way a configured
 location is:
 
 - `[<kind>+]<locator>[#<version>]`
@@ -96,23 +96,23 @@ class RequestedBuild:
         return (self.location, self.version_regex)
 
 
-def spell_location(kind, locator, version="") -> str:
-    """Spell a source and a version in one field, the kind always written."""
+def compose_location(kind, locator, version="") -> str:
+    """Compose a source and a version in one field, the kind always written."""
     if kind not in source.SOURCE_KINDS:
         raise ValueError(
             "unknown source kind '{}': expected {}".format(
                 kind, ", ".join(source.SOURCE_KINDS)
             )
         )
-    spelled = kind + source_location.KIND_SEPARATOR + locator
+    composed = kind + source_location.KIND_SEPARATOR + locator
     if version:
-        spelled += source_location.VERSION_SEPARATOR + version
-    return spelled
+        composed += source_location.VERSION_SEPARATOR + version
+    return composed
 
 
-def spell_identity(identity, version="") -> str:
-    """Spell an identity and a version in one field."""
-    spelled = str(identity)
+def compose_identity(identity, version="") -> str:
+    """Compose an identity and a version in one field."""
+    composed = str(identity)
     if version:
-        spelled += source_location.VERSION_SEPARATOR + version
-    return spelled
+        composed += source_location.VERSION_SEPARATOR + version
+    return composed

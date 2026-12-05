@@ -93,7 +93,7 @@ class Pinning(Enum):
         REVISION -> resolved.revision      what that resolved to
 
     Only REVISION needs a resolution to name a root. A dependency is the one
-    kind that writes its resolution down, in `dependencies.json`, therefore it
+    kind that writes its resolution down, in the lock, therefore it
     is the one kind that can afford REVISION. The others name their root from
     what was configured, so `golem configure` locates them with the network
     closed.

@@ -58,17 +58,24 @@ class ResolvedToolchain:
     @classmethod
     def from_options(cls, options):
         """
-        What the parent found, as told:
-        - `--resolved-compiler`
-        - `--resolved-arch`
+        Get the toolchain a parent told this build, None when none did.
 
-        None when nothing was told, which is what happens for the root project.
+        Two options carry it:
+        - `--resolved-compiler`, which only a parent ever passes
+        - `--resolved-arch`, which a parent passes too, and which a project's own
+          configure settles and persists for itself, the root's included
 
-        Not `--arch`, since that one is the request the child's configure confirms.
+        So the compiler is what names a told pair, and an arch standing alone is a
+        project reading back what it settled.
+
+        Not `--arch`, since that one is the request a configure confirms.
         """
-        if not options.resolved_compiler and not options.resolved_arch:
+        if not options.resolved_compiler:
+            # No toolchain, because there is no parent who resolved the compiler for us.
             return None
-        if not options.resolved_compiler or not options.resolved_arch:
+        if not options.resolved_arch:
+            # When there is a resolved compiler, there is a parent, and therefore a
+            # resolved arch is expected. Finding none is an error.
             raise ValueError(
                 "--resolved-compiler and --resolved-arch travel together: the "
                 "parent settles both at configure and hands both down"

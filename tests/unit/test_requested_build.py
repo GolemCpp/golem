@@ -79,7 +79,7 @@ def test_the_resolution_key_is_the_source_and_the_version_as_asked():
 
 
 @pytest.mark.parametrize(
-    "kind, locator, version, spelled",
+    "kind, locator, version, composed",
     [
         (
             "git",
@@ -98,17 +98,19 @@ def test_the_resolution_key_is_the_source_and_the_version_as_asked():
         ("directory", "../mylib", "", "directory+../mylib"),
     ],
 )
-def test_a_location_is_spelled_with_its_kind_always_written(
-    kind, locator, version, spelled
+def test_a_location_is_composed_with_its_kind_always_written(
+    kind, locator, version, composed
 ):
-    assert requested_build.spell_location(kind, locator, version) == spelled
+    assert requested_build.compose_location(kind, locator, version) == composed
 
 
 def test_an_unknown_kind_is_refused():
     with pytest.raises(ValueError):
-        requested_build.spell_location("svn", "https://example/repo", "")
+        requested_build.compose_location("svn", "https://example/repo", "")
 
 
-def test_an_identity_is_spelled_without_a_kind():
-    assert requested_build.spell_identity("@d@example", "^3.0.0") == "@d@example#^3.0.0"
-    assert requested_build.spell_identity("@d@example") == "@d@example"
+def test_an_identity_is_composed_without_a_kind():
+    assert (
+        requested_build.compose_identity("@d@example", "^3.0.0") == "@d@example#^3.0.0"
+    )
+    assert requested_build.compose_identity("@d@example") == "@d@example"

@@ -49,12 +49,16 @@ def test_nothing_told_is_no_toolchain():
     assert ResolvedToolchain.from_options(make_options()) is None
 
 
-@pytest.mark.parametrize(
-    "resolved_compiler, resolved_arch", [("gcc-15.2.0", None), (None, "x86_64")]
-)
-def test_the_pair_travels_together(resolved_compiler, resolved_arch):
+def test_the_pair_travels_together():
     with pytest.raises(ValueError):
-        ResolvedToolchain.from_options(make_options(resolved_compiler, resolved_arch))
+        ResolvedToolchain.from_options(make_options("gcc-15.2.0", None))
+
+
+def test_an_arch_alone_is_what_a_project_settled_for_itself():
+    # The root's own configure settles the arch and persists it, so the option
+    # comes back set on every command the root runs. Only a parent ever names
+    # the compiler, therefore that one is what tells a told pair.
+    assert ResolvedToolchain.from_options(make_options(None, "x86_64")) is None
 
 
 def test_the_arch_is_normalized_the_way_a_persisted_one_is():

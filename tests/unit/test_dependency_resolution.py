@@ -1,9 +1,12 @@
 from types import SimpleNamespace
 
+from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem.dependency_resolution import DependencyResolution
 from golemcpp.golem.dependency_resolution import RecipeLink
 from golemcpp.golem.resolved_version import ResolvedVersion
 from golemcpp.golem.source_id import SourceId
+
+STUB_REVISION = "65ee68451d8eb2b5f3a30b410476ab83deb3289b"
 
 
 def test_a_resolution_that_worked_nothing_out_says_so():
@@ -125,3 +128,34 @@ def test_a_resolution_with_no_version_records_none():
 
     assert "version" not in recorded.to_dict()
     assert DependencyResolution.from_dict(recorded.to_dict()) == recorded
+
+
+def make_answer(reference="v3.12.0", revision=STUB_REVISION, recipe=()):
+    """What an earlier resolve in the tree landed on, as a lock entry holds it."""
+    return BuildResolution(
+        version=ResolvedVersion(reference=reference, revision=revision),
+        recipe=tuple(recipe),
+    )
+
+
+def test_an_adopted_answer_keeps_what_reading_the_declaration_settled():
+    # The locator and the identity came from the golemfile; the answer brings
+    # the version and the recipe that served it, and nothing else moves.
+    settled = DependencyResolution().settle_locator("https://host/json.git", "git")
+    chain = (RecipeLink(name="@json", cookbook="@recipes@golemcpp@github.com#3c9a"),)
+
+    adopted = settled.adopt(make_answer(recipe=chain))
+
+    assert adopted.locator == "https://host/json.git"
+    assert str(adopted.identity) == "@json@@host"
+    assert adopted.version.revision == STUB_REVISION
+    assert adopted.recipe == chain
+
+
+def test_an_answer_without_a_recipe_leaves_the_recorded_one():
+    # A lock entry recording no recipe says nothing about which one served the
+    # dependency, so a chain already worked out stays.
+    chain = (RecipeLink(name="@json", cookbook="@recipes@golemcpp@github.com#3c9a"),)
+    recorded = DependencyResolution(recipe=chain)
+
+    assert recorded.adopt(make_answer()).recipe == chain

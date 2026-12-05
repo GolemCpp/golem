@@ -187,9 +187,13 @@ def test_main_sets_project_and_build_dir_before_calling_waf(tmp_path, monkeypatc
 
     assert result == 0
     assert captured["build_dir"] == str(project_dir / "build" / "golem")
+    # --top pins waf to this build directory: a dependency's resolve stands in a
+    # scratch under the root's, and waf climbing for a lock file would run it
+    # as the root.
     assert captured["argv"] == [
         "golem",
         "configure",
+        "--top=" + str(project_dir / "build" / "golem"),
         "--clangd",
         "--project-dir=" + str(project_dir),
         "--build-dir=" + str(project_dir / "build"),

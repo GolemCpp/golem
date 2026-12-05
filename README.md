@@ -63,6 +63,7 @@ Have a look at the full example in [examples/minimal](/examples/minimal).
 - [examples/cppfront](/examples/cppfront) - Basic cppfront program.
 - [examples/dependencies](/examples/dependencies) - Override resolved dependency versions with `overrides.json`.
 - [examples/hello](/examples/hello) - Smallest Hello World program.
+- [examples/lock](/examples/lock) - Resolve a deep dependency tree with a diamond and read it in the lock file.
 - [examples/minimal](/examples/minimal) - Basic library plus program with a dependency.
 - [examples/modules](/examples/modules) - Basic library plus program with a dependency using C++ modules.
 - [examples/package](/examples/package) - Build and package a Qt application.

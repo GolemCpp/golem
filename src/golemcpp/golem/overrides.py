@@ -12,6 +12,7 @@ import json
 import os
 from collections import OrderedDict
 
+from golemcpp.golem import condition
 from golemcpp.golem import helpers
 from golemcpp.golem.dependency import Dependency
 
@@ -21,15 +22,7 @@ OVERRIDES_FILENAME = "overrides.json"
 
 # The members an override writes onto the dependency it matches. The others it
 # carries say which dependency is meant, not what to change about it.
-OVERRIDDEN_MEMBERS = (
-    "version",
-    "resolved",
-    "shallow",
-    "link",
-    "variant",
-    "runtime_link",
-    "runtime_variant",
-)
+OVERRIDDEN_MEMBERS = ("version", "resolved", "shallow") + condition.ASKED_FIELDS
 
 
 def read_overrides(path, project_dir):

@@ -51,11 +51,7 @@ def build(bld):
     bld.options.variant = bld.options.variant.lower()
 
     if bld.options.export:
-        if os.path.exists(bld.options.export):
-            bld.add_post_fun(builder.export)
-        else:
-            print("ERROR: export path doesn't exist")
-            return
+        bld.add_post_fun(builder.export)
 
     builder.build(bld)
 

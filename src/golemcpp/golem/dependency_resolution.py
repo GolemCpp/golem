@@ -66,10 +66,7 @@ class DependencyResolution:
 
     def settle_locator(self, locator: str, kind: str) -> "DependencyResolution":
         """
-        This resolution with where the source is, and what it is.
-
-        The identity is composed here rather than taken, therefore no caller can
-        settle a locator and leave a resolution disagreeing with itself.
+        Modify a copy of this resolution with where the source is, and what it is.
         """
         return replace(
             self,
@@ -80,12 +77,18 @@ class DependencyResolution:
 
     def settle_version(self, version: ResolvedVersion) -> "DependencyResolution":
         """
-        This resolution with the version the request landed on.
-
-        Two passes fill one of these, therefore this keeps what reading the
-        location already settled.
+        Modify a copy of this resolution with the version the request landed on.
         """
         return replace(self, version=version)
+
+    def adopt(self, resolution) -> "DependencyResolution":
+        """
+        Modify a copy of this resolution with the version and recipe from the given resolution.
+        """
+        adopted = replace(self, version=resolution.version)
+        if not resolution.recipe:
+            return adopted
+        return replace(adopted, recipe=tuple(resolution.recipe))
 
     def settle_recipe(self, recipe) -> "DependencyResolution":
         """

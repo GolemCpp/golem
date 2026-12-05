@@ -42,7 +42,7 @@ from golemcpp.golem import cache_directory
 from golemcpp.golem import cache_manager
 from golemcpp.golem import safe_part
 from golemcpp.golem.context import Context
-from golemcpp.golem.dependency import Dependency
+from golemcpp.golem.requested_build import RequestedBuild
 from golemcpp.golem.locator import generate_id
 from golemcpp.golem.resource import Resource
 from golemcpp.golem.resource_manifest import ResourceKind
@@ -465,54 +465,43 @@ def test_make_minimized_resource_name_separates_kinds(tmp_path):
     assert len(names) == len(ResourceKind)
 
 
-# -- context.make_dependencies_slug -----------------------------------------
+# -- requested_build.RequestedBuild.id --------------------------------------
 
 
-JSON = ("json", "https://github.com/nlohmann/json.git", "^3.0.0")
-SPDLOG = ("spdlog", "https://github.com/gabime/spdlog.git", "1.12.0")
+JSON = "git+https://github.com/nlohmann/json.git#^3.0.0"
+SPDLOG = "git+https://github.com/gabime/spdlog.git#1.12.0"
 
 
-def make_dependencies(*declared):
-    """The dependencies a corpus entry declares, each name/repository/version
-    optionally followed by what it is built as."""
-    made = []
-    for name, repository, version, *built_as in declared:
-        made.append(
-            Dependency(
-                name=name,
-                repository=repository,
-                version=version,
-                **(built_as[0] if built_as else {}),
-            )
-        )
-    return made
+def make_request(location, **asked):
+    """A corpus entry: a location, and what the source is asked to be built as."""
+    return RequestedBuild(location=location, **asked)
 
 
-SLUG_IDENTITIES = [
-    ("e3b0c442", [()]),
-    ("2d1c519b", [(JSON,)]),
-    ("6c475ef9", [(JSON, SPDLOG)]),
-    # Order is part of the slug: the strings are concatenated, not sorted.
-    ("73adb607", [(SPDLOG, JSON)]),
-    # The slug names a build, so what a dependency is built as belongs in it.
-    # Two lists differing only in linkage are two builds, and `bin-<slug>` has
-    # to hold them apart.
-    ("94023ed6", [(JSON + ({"link": "shared"},),)]),
-    ("4a57854f", [(JSON + ({"link": "static"},),)]),
+REQUEST_IDENTITIES = [
+    ("47a04b94", [(JSON, {})]),
+    ("2d374ce2", [(SPDLOG, {})]),
+    # The id names an ask, so what a source is built as belongs in it: two asks
+    # differing only in linkage are two entries and two builds.
+    ("9934346e", [(JSON, {"link": "shared"})]),
+    ("82901adb", [(JSON, {"link": "static"})]),
+    # A configuration propagated to it is an ask too.
+    ("c61fc159", [(JSON, {"configuration": {"defines": ["TRACE=1"]}})]),
+    # An identity and a URL naming one source are two spellings, kept apart:
+    # golem does not prove them equal.
+    ("f3958a54", [("@json@nlohmann#^3.0.0", {})]),
 ]
 
 
-@pytest.mark.parametrize("dependencies, identity", composes(SLUG_IDENTITIES))
-def test_a_dependency_list_composes_its_identity(dependencies, identity):
-    context = Context.__new__(Context)
-
-    assert context.make_dependencies_slug(make_dependencies(*dependencies)) == identity
-
-
-def test_no_two_dependency_lists_share_an_identity():
-    assert_no_two_groups_share_an_identity(SLUG_IDENTITIES)
+@pytest.mark.parametrize("asked, identity", composes(REQUEST_IDENTITIES))
+def test_a_request_composes_its_identity(asked, identity):
+    location, asked = asked
+    assert make_request(location, **asked).id == identity
 
 
-@pytest.mark.parametrize("identity", [i for i, _ in SLUG_IDENTITIES])
-def test_a_slug_identity_is_a_usable_name(identity):
+def test_no_two_requests_share_an_identity():
+    assert_no_two_groups_share_an_identity(REQUEST_IDENTITIES)
+
+
+@pytest.mark.parametrize("identity", [i for i, _ in REQUEST_IDENTITIES])
+def test_a_request_identity_is_a_usable_name(identity):
     assert_is_a_usable_name(identity)
