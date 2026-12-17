@@ -15,8 +15,14 @@ from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
 
+from golemcpp.golem import lock_built_digest
 from golemcpp.golem.resolved_version import ResolvedVersion
 from golemcpp.golem.source_id import SourceId
+
+# Excluded fields from the 'built' digest, which is meant to uniquely identify a build:
+# - 'cookbook' and 'revision' are informative, but 'digest' holds something better,
+#   all the recipe's content. It's more specific and works with cookbooks without Git.
+NOT_IN_BUILT = ("cookbook", "revision")
 
 
 @dataclass(frozen=True)
@@ -28,14 +34,40 @@ class RecipeLink:
     """
 
     name: str = ""
+    # The cookbook's cache key.
     cookbook: str = ""
+    digest: str = ""
+    # Note that a directory cookbook has no revision.
+    revision: str = ""
+
+    @classmethod
+    def from_declaration(cls, declaration) -> "RecipeLink":
+        """Record one link of a resolved chain."""
+        return cls(
+            name=str(declaration.rung),
+            cookbook=declaration.cookbook.cache_key,
+            digest=declaration.make_content_digest(),
+            revision=declaration.cookbook_revision,
+        )
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "cookbook": self.cookbook}
+        recorded = {
+            "name": self.name,
+            "cookbook": self.cookbook,
+            "digest": self.digest,
+        }
+        if self.revision:
+            recorded["revision"] = self.revision
+        return lock_built_digest.declare(recorded, NOT_IN_BUILT)
 
     @classmethod
     def from_dict(cls, data) -> "RecipeLink":
-        return cls(name=data.get("name", ""), cookbook=data.get("cookbook", ""))
+        return cls(
+            name=data.get("name", ""),
+            cookbook=data.get("cookbook", ""),
+            digest=data.get("digest", ""),
+            revision=data.get("revision", ""),
+        )
 
 
 @dataclass(frozen=True)
@@ -64,6 +96,13 @@ class DependencyResolution:
             self.locator or self.kind or self.identity or self.version or self.recipe
         )
 
+    def describe(self) -> str:
+        """Describe a resolution in one line (source and revision)"""
+        parts = [str(self.identity)] if self.identity else []
+        if self.version.revision:
+            parts.append(self.version.revision)
+        return " ".join(parts) or "nothing"
+
     def settle_locator(self, locator: str, kind: str) -> "DependencyResolution":
         """
         Modify a copy of this resolution with where the source is, and what it is.
@@ -83,7 +122,8 @@ class DependencyResolution:
 
     def adopt(self, resolution) -> "DependencyResolution":
         """
-        Modify a copy of this resolution with the version and recipe from the given resolution.
+        Modify a copy of this resolution with the version and recipe from the
+        given resolution.
         """
         adopted = replace(self, version=resolution.version)
         if not resolution.recipe:
@@ -97,11 +137,7 @@ class DependencyResolution:
         return replace(
             self,
             recipe=tuple(
-                RecipeLink(
-                    name=str(declaration.rung),
-                    cookbook=declaration.cookbook.cache_key,
-                )
-                for declaration in recipe.chain
+                RecipeLink.from_declaration(declaration) for declaration in recipe.chain
             ),
         )
 

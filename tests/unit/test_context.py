@@ -30,6 +30,12 @@ from golemcpp.golem.context import Phase
 from golemcpp.golem.definition import Definition
 from golemcpp.golem.dependency import Dependency
 from golemcpp.golem.export_manifest import ExportManifest
+from golemcpp.golem.lockfile import Lock
+from golemcpp.golem.lockfile import LockEntry
+from golemcpp.golem.overrides_record import OverrideEffect
+from golemcpp.golem.overrides_record import OverridesRecord
+from golemcpp.golem.requested_build import RequestedBuild
+from golemcpp.golem.source_id import SourceId
 from golemcpp.golem.project import Project
 from golemcpp.golem.dependency_manager import get_dependency_manager
 from golemcpp.golem.cookbook_manager import get_cookbook_manager
@@ -2616,3 +2622,63 @@ def test_a_request_the_lock_does_not_answer_stays_unresolved(monkeypatch):
     assert queried == []
     assert not dependency.resolved.version
     assert reported == ["json: not in the lock"]
+
+
+def make_overrides_record_context(tmp_path, lock=None):
+    """A context answering only what the overrides changed, and where it goes."""
+    context = Context.__new__(Context)
+    context.overrides_changes = []
+    context.overrides_record = None
+    context.lock = lock
+    context.make_golem_path = lambda path: os.path.join(str(tmp_path), "golem", path)
+    return context
+
+
+def test_the_overrides_record_sits_with_the_ask_record(tmp_path):
+    context = make_overrides_record_context(tmp_path)
+
+    assert context.get_overrides_record_path() == os.path.join(
+        str(tmp_path), "golem", "asked", "overrides.json"
+    )
+
+
+def test_an_overridden_dependency_is_recorded_against_its_lock_entry(tmp_path):
+    # The id pairs the effect with the request and the resolution, and the
+    # identity names the source without that pairing.
+    request = RequestedBuild(location="git+https://host/json.git#^4.0.0", link="shared")
+    lock = Lock()
+    lock.add(
+        LockEntry(
+            request=request,
+            resolved=BuildResolution(identity=SourceId.parse("@json@@host")),
+        )
+    )
+    context = make_overrides_record_context(tmp_path, lock=lock)
+    context.make_requested_build_for = lambda dep: request
+    dependency = declare_dependency(repository="https://host/json.git")
+    context.overrides_changes = [(dependency, {"version": ("^3.0.0", "^4.0.0")})]
+
+    context.settle_overrides_record()
+
+    assert context.get_overrides_record().effects == {
+        request.id: OverrideEffect(
+            id=request.id,
+            identity="@json@@host",
+            changed={"version": {"from": "^3.0.0", "to": "^4.0.0"}},
+        )
+    }
+
+
+def test_a_command_that_resolves_nothing_reads_what_the_resolve_left(tmp_path):
+    context = make_overrides_record_context(tmp_path)
+    written = OverridesRecord()
+    written.add(
+        OverrideEffect(
+            id="aaaa1111",
+            identity="@json@@host",
+            changed={"link": {"from": "static", "to": "shared"}},
+        )
+    )
+    written.write(context.get_overrides_record_path())
+
+    assert context.get_overrides_record() == written

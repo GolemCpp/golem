@@ -3,8 +3,10 @@ from dataclasses import replace
 
 import pytest
 
+from golemcpp.golem import lock_built_digest
 from golemcpp.golem import lockfile
 from golemcpp.golem.build_resolution import BuildResolution
+from golemcpp.golem.dependency_resolution import RecipeLink
 from golemcpp.golem.lockfile import Lock
 from golemcpp.golem.lockfile import LockEntry
 from golemcpp.golem.lockfile import Lockfile
@@ -165,6 +167,141 @@ def test_an_entry_is_built_under_the_digest_of_what_it_was_asked():
     assert lock.entries[b.id].built == named
     lock.settle_built(b.id, {"configuration": {"cxxflags": ["-O3"]}, "options": {}})
     assert lock.entries[b.id].built != named
+
+
+def served_by(entry, digest, revision, cookbook="@recipes@golemcpp@github.com#v2=fb0"):
+    """The same entry, served by a recipe of a given content, read somewhere."""
+    link = RecipeLink(name="@d", cookbook=cookbook, digest=digest, revision=revision)
+    return replace(entry, resolved=replace(entry.resolved, recipe=(link,)))
+
+
+def test_an_ask_record_is_the_entry_whole_and_the_lock_below():
+    # Nothing is left out for being said elsewhere. The overrides are absent
+    # rather than exempt, since they live in a file of their own.
+    lock, b, *_ = make_chain()
+
+    record = lock.make_asked_record(b.id, make_values())
+
+    assert list(record) == ["request", "resolved", "lock"]
+    assert record["request"] == b.request.to_dict()
+    assert record["resolved"] == b.resolved.to_dict()
+
+
+def test_an_ask_record_holds_a_lock_and_not_the_file_carrying_one():
+    # The format's own version would otherwise name every build directory.
+    lock, b, *_ = make_chain()
+
+    record = lock.make_asked_record(b.id, make_values())
+
+    assert set(record["lock"]) == {"resolved_for", "dependencies", "entries"}
+
+
+def test_a_digest_of_a_record_skips_what_the_record_declares():
+    lock, b, _, d_plain, _ = make_chain()
+    lock.add(served_by(d_plain, "aa11", "c0ffee1"))
+
+    record = lock.make_asked_record(b.id, make_values())
+    recorded = json.dumps(record)
+    digested = json.dumps(lock_built_digest.drop_not_in_built(record))
+
+    # The record says where the recipe was read, and no build is named after it.
+    assert "c0ffee1" in recorded
+    assert "c0ffee1" not in digested
+    # What the recipe holds is what names the build.
+    assert "aa11" in digested
+
+
+def built_of(lock, *entries):
+    """What every given entry's build directory is named, after naming them all."""
+    lock.settle_built_entries(make_values())
+    return tuple(lock.entries[entry.id].built for entry in entries)
+
+
+def test_what_a_recipe_holds_names_a_build_and_where_it_was_read_does_not():
+    lock, b, _, d_plain, _ = make_chain()
+
+    lock.add(served_by(d_plain, "aa11", "c0ffee1"))
+    named = built_of(lock, d_plain, b)
+
+    # A cookbook bump that changed no recipe moves its cache key and its
+    # revision, and the recipe it serves is the same one, therefore the leaf is
+    # the same build and so is its consumer.
+    lock.add(
+        served_by(
+            d_plain, "aa11", "deadbee", cookbook="@recipes@golemcpp@github.com#v3=91c"
+        )
+    )
+    assert built_of(lock, d_plain, b) == named
+
+    # An edited recipe: it is the project file the leaf is built from, therefore
+    # the leaf is another build, and so is everything that asks for it.
+    lock.add(served_by(d_plain, "bb22", "deadbee"))
+    edited = built_of(lock, d_plain, b)
+    assert edited[0] != named[0]
+    assert edited[1] != named[1]
+
+
+def asked_as(location, locator, revision=""):
+    """One entry, as a consumer wrote its request and as a fetch reached it."""
+    return LockEntry(
+        request=RequestedBuild(location=location, link="shared"),
+        resolved=BuildResolution(
+            locator=locator,
+            kind="git" if revision else "directory",
+            identity=SourceId.from_locator(locator),
+            version=ResolvedVersion(reference="v1.0.0", revision=revision),
+        ),
+    )
+
+
+def built_names_of(*entries):
+    """The names the build directories of a lock asking for every entry carry."""
+    lock = Lock(dependencies=tuple(entry.id for entry in entries))
+    for entry in entries:
+        lock.add(entry)
+    lock.settle_built_entries(make_values())
+    return {lock.entries[entry.id].built for entry in entries}
+
+
+def test_a_path_written_two_ways_is_one_build():
+    # Two consumers at two depths write one directory two ways. Two entries,
+    # since a lock pairs an entry with the declaration as written, and one build.
+    near = asked_as("directory+../formatter", "file:///srv/sources/formatter")
+    far = asked_as("directory+../../formatter", "file:///srv/sources/formatter")
+
+    assert near.id != far.id
+    assert len(built_names_of(near, far)) == 1
+
+
+def test_a_repository_reached_two_ways_is_one_build():
+    # An https remote and an ssh one compose one identity, therefore one commit
+    # reached through either is the same content.
+    over_https = asked_as(
+        "git+https://github.com/example/d.git#^1.0.0",
+        "https://github.com/example/d.git",
+        revision="d9f0",
+    )
+    over_ssh = asked_as(
+        "git+ssh://git@github.com/example/d.git#^1.0.0",
+        "ssh://git@github.com/example/d.git",
+        revision="d9f0",
+    )
+
+    assert over_https.resolved.identity == over_ssh.resolved.identity
+    assert over_https.id != over_ssh.id
+    assert len(built_names_of(over_https, over_ssh)) == 1
+
+
+def test_a_recipe_names_the_build_it_serves_and_no_other():
+    # Two leaves asked the same way, one of them served by a recipe.
+    lock, _, _, d_plain, d_flagged = make_chain()
+    before = built_of(lock, d_plain, d_flagged)
+
+    lock.add(served_by(d_plain, "aa11", "c0ffee1"))
+    after = built_of(lock, d_plain, d_flagged)
+
+    assert after[0] != before[0]
+    assert after[1] == before[1]
 
 
 def test_a_child_lock_merges_into_its_parent():

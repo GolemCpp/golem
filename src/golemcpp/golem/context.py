@@ -33,6 +33,7 @@ from golemcpp.golem.dependency_manager import get_dependency_manager
 from golemcpp.golem.overlay_manager import get_overlay_manager
 from golemcpp.golem.cookbook_manager import get_cookbook_manager
 from golemcpp.golem import overrides
+from golemcpp.golem import overrides_record
 from golemcpp.golem import directory_origin_record
 from golemcpp.golem.directory_origin_record import DirectoryOriginRecord
 from golemcpp.golem import helpers
@@ -117,6 +118,13 @@ class Context:
         self.script_building_config = None
 
         self.resolved_overrides = ""
+
+        # The changes applied by the overrides on this project's own dependencies, as
+        # reported by apply_overrides.
+        self.overrides_changes = []
+
+        # The file that records the changes applied by the overrides.
+        self.overrides_record = None
 
         self.cache_configuration = None
         self.repository = None
@@ -311,6 +319,7 @@ class Context:
         # Write the lock
 
         self.lock = Lock()
+        self.overrides_record = overrides_record.OverridesRecord()
         for dependency in self.list_declared_dependencies():
             self.lock.add(self.make_lock_entry(dependency))
         self.lock.dependencies = tuple(entry.id for entry in self.lock.entries.values())
@@ -325,7 +334,9 @@ class Context:
         """
         overrides_configuration = self.load_overrides_configuration()
         if overrides_configuration:
-            overrides.apply_overrides(overrides_configuration, self.project.deps)
+            self.overrides_changes = overrides.apply_overrides(
+                overrides_configuration, self.project.deps
+            )
 
         self.settle_dependency_identities()
 
@@ -349,6 +360,22 @@ class Context:
         Get the path of the lock under work, while resolving dependencies.
         """
         return self.get_asked_path(lockfile.LOCK_FILENAME + ".pending")
+
+    def get_overrides_record_path(self):
+        """
+        Get the path of the overrides record.
+        """
+        return self.get_asked_path(overrides_record.OVERRIDES_RECORD_FILENAME)
+
+    def get_overrides_record(self):
+        """
+        Get what the overrides changed, for every dependency below this project.
+        """
+        if self.overrides_record is None:
+            self.overrides_record = overrides_record.OverridesRecord.read(
+                self.get_overrides_record_path()
+            )
+        return self.overrides_record
 
     def read_lock_file(self):
         """
@@ -422,6 +449,9 @@ class Context:
         combined with what this project asks.
 
         This constitutes the request found in lock entries.
+
+        Overrides are already applied. What changed is recorded in the override record
+        next to the lockfile.
         """
         return RequestedBuild(
             location=dep.requested_location(),
@@ -573,15 +603,23 @@ class Context:
         """
         Lockfile(locks=[self.lock]).write(self.get_pending_lock_path())
 
-    def get_dependency_lock_path(self, dep):
-        """Get where a dependency's own resolve wrote its lock."""
+    def get_dependency_asked_path(self, dep, name=""):
+        """
+        Get where a dependency's own resolve wrote what is asked.
+
+        E.g. lockfile, overrides record, etc.
+        """
         return os.path.join(
             self.get_resolve_directory(),
             self.make_requested_build_for(dep).id,
             "golem",
             "asked",
-            lockfile.LOCK_FILENAME,
+            name,
         )
+
+    def get_dependency_lock_path(self, dep):
+        """Get where a dependency's own resolve wrote its lock."""
+        return self.get_dependency_asked_path(dep, lockfile.LOCK_FILENAME)
 
     def merge_dependency_lock(self, dep):
         """
@@ -602,6 +640,16 @@ class Context:
         # Merge the dependency's dependencies in the project's lock.
 
         self.lock.merge(dependency_lock)
+
+        # Fold what the overrides changed below.
+
+        self.get_overrides_record().merge(
+            overrides_record.OverridesRecord.read(
+                self.get_dependency_asked_path(
+                    dep, overrides_record.OVERRIDES_RECORD_FILENAME
+                )
+            )
+        )
 
         # Add the dependency itself to the lock.
 
@@ -642,7 +690,7 @@ class Context:
 
         # Compute the "built" field of each entry, where the build will sit in cache.
 
-        self.lock.settle_built_entries(context, self.read_overrides_record())
+        self.lock.settle_built_entries(context)
 
         # Update the project's lock file with our lock.
 
@@ -655,30 +703,28 @@ class Context:
         if os.path.exists(self.get_pending_lock_path()):
             os.remove(self.get_pending_lock_path())
 
-        # Record the overrides used to resolve and make the lock.
+        # Record what the overrides changed.
 
-        self.write_overrides_record(self.get_asked_path())
+        self.settle_overrides_record()
+        self.get_overrides_record().write(self.get_overrides_record_path())
 
         Logs.info("Saving resolved dependencies " + self.get_lock_path())
 
-    def read_overrides_record(self):
-        """Read the overrides in effect, layered, as the ask record holds them."""
-        if not self.resolved_overrides or not os.path.isfile(self.resolved_overrides):
-            return []
-        with open(self.resolved_overrides, "r", encoding="utf-8") as filein:
-            return json.load(filein)
-
-    def write_overrides_record(self, directory):
-        """Write the overrides in effect, layered, as the ask record holds them."""
-        overrides_record = self.read_overrides_record()
-        if not overrides_record:
-            return
-        helpers.make_directory(directory)
-        with open(
-            os.path.join(directory, "overrides.json"), "w", encoding="utf-8"
-        ) as fileout:
-            json.dump(overrides_record, fileout, indent=2)
-            fileout.write("\n")
+    def settle_overrides_record(self):
+        """
+        Record what the overrides changed about this project's own dependencies.
+        """
+        for dependency, changed in self.overrides_changes:
+            entry_id = self.make_requested_build_for(dependency).id
+            entry = self.lock.entries.get(entry_id)
+            resolved = entry.resolved if entry else dependency.resolved
+            self.get_overrides_record().add(
+                overrides_record.OverrideEffect(
+                    id=entry_id,
+                    identity=str(resolved.identity or ""),
+                    changed=overrides_record.make_changed(changed),
+                )
+            )
 
     def write_asked_record(self, dep, build_location):
         """
@@ -689,7 +735,9 @@ class Context:
         helpers.make_directory(asked)
         below = self.lock.subtree(entry_id, condition.make_context_values(self))
         Lockfile(locks=[below]).write(os.path.join(asked, lockfile.LOCK_FILENAME))
-        self.write_overrides_record(asked)
+        self.get_overrides_record().narrow(below.entries.keys()).write(
+            os.path.join(asked, overrides_record.OVERRIDES_RECORD_FILENAME)
+        )
 
     def get_project_dir(self):
         return self.context.options.project_dir
@@ -6154,11 +6202,11 @@ class Context:
     def write_exports(self):
         """
         Write what this build exports.
-        
+
         This includes:
         - one configuration per target asked
         - the manifest
-        
+
         First, it writes into `exports.pending/`, then moves it under `exports/`.
 
         The first export generates an `exports/` that is complete. A later one (e.g.

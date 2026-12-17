@@ -23,8 +23,20 @@ def test_a_request_writes_what_is_set_and_nothing_empty():
         "runtime_link": "shared",
         "runtime_variant": "release",
         "variant": "release",
+        "not_in_built": ["location"],
     }
-    assert RequestedBuild(location="@d@example").to_dict() == {"location": "@d@example"}
+    assert RequestedBuild(location="@d@example").to_dict() == {
+        "location": "@d@example",
+        "not_in_built": ["location"],
+    }
+
+
+def test_a_request_declares_what_naming_a_build_leaves_out():
+    # How the question is written, which the resolution answers for. A field it
+    # does not record is not declared, so the block answers for what is there.
+    declared = make_request(version_regex=r"^v(\d+\.\d+\.\d+)$").to_dict()
+
+    assert declared["not_in_built"] == ["location", "version_regex"]
 
 
 def test_a_request_round_trips():

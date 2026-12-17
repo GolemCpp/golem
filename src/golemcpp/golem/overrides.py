@@ -5,7 +5,9 @@ one version or one variant.
 
 An overlay carries one at its root under `OVERRIDES_FILENAME`, and several
 overlays are layered into one by merge_overrides. This module owns the format
-and the layering; where the files come from is the Context's business.
+and the layering, but where the files come from is the Context's business.
+
+The effective changes applied on dependencies are described through `overrides_record`.
 """
 
 import json
@@ -76,20 +78,37 @@ def merge_overrides(contributions):
     return [Dependency.unserialize_from_json(entry) for entry in merged.values()]
 
 
+# TODO: An override names a source, and every dependency on that source is patched
+# wherever it sits, so a tree cannot be patched in part. Let an override target one
+# dependency, or the subtree below one, so that a consumer pins what it needs without
+# its siblings being pinned with it.
 def apply_overrides(overrides, dependencies):
     """
     Write each override onto the dependency coming from the same source. A
     dependency no override names keeps what it declares, and only the members an
     override sets are written, so it patches a dependency rather than replacing
     it.
+
+    Report the changes applied on each dependency.
     """
+    changed = []
+
     for dependency in dependencies:
         for override in overrides:
             if dependency.get_source_location() != override.get_source_location():
                 continue
 
+            effect = {}
             for member in OVERRIDDEN_MEMBERS:
                 value = getattr(override, member)
-                if value:
-                    setattr(dependency, member, value)
+                held = getattr(dependency, member)
+                if not value or value == held:
+                    continue
+                effect[member] = (held, value)
+                setattr(dependency, member, value)
+
+            if effect:
+                changed.append((dependency, effect))
             break
+
+    return changed

@@ -69,45 +69,96 @@ def test_nothing_recorded_is_nothing_worked_out():
     assert not DependencyResolution.from_dict(None)
 
 
-def make_chain(*links):
-    """A resolved recipe, as the resolver hands one over."""
+def make_declaration(name, cookbook, digest="7d1f0a3c", revision="e8fbcc1"):
+    """One link of a chain, as a cookbook declares it."""
     return SimpleNamespace(
-        chain=tuple(
-            SimpleNamespace(
-                rung=SourceId.parse(name), cookbook=SimpleNamespace(cache_key=cookbook)
-            )
-            for name, cookbook in links
-        )
+        rung=SourceId.parse(name),
+        cookbook=SimpleNamespace(cache_key=cookbook),
+        make_content_digest=lambda: digest,
+        cookbook_revision=revision,
     )
+
+
+def make_chain(*declarations):
+    """A resolved recipe, as the resolver hands one over."""
+    return SimpleNamespace(chain=tuple(declarations))
 
 
 def test_a_resolution_records_the_recipes_that_served_it():
     resolved = DependencyResolution().settle_recipe(
-        make_chain(("@boost", "@recipes@golemcpp@github.com#v2=fb04dcb6"))
+        make_chain(
+            make_declaration("@boost", "@recipes@golemcpp@github.com#v2=fb04dcb6")
+        )
     )
 
     assert resolved.recipe == (
-        RecipeLink(name="@boost", cookbook="@recipes@golemcpp@github.com#v2=fb04dcb6"),
+        RecipeLink(
+            name="@boost",
+            cookbook="@recipes@golemcpp@github.com#v2=fb04dcb6",
+            digest="7d1f0a3c",
+            revision="e8fbcc1",
+        ),
     )
+
+
+def test_a_recipe_declares_what_naming_a_build_leaves_out():
+    # The cache key finds the very directory the recipe was read in and the
+    # revision says which commit of it, where the digest is what it holds.
+    recorded = RecipeLink.from_declaration(
+        make_declaration("@boost", "@recipes@golemcpp@github.com#v2=fb04dcb6")
+    ).to_dict()
+
+    assert recorded["not_in_built"] == ["cookbook", "revision"]
+    assert recorded["digest"] == "7d1f0a3c"
+
+
+def test_a_cookbook_with_no_revision_declares_none():
+    # A cookbook read out of a directory has no revision, therefore the block
+    # names the cookbook alone.
+    recorded = RecipeLink.from_declaration(
+        make_declaration("@mylib", "@mylib@tmp@_local_", revision="")
+    ).to_dict()
+
+    assert "revision" not in recorded
+    assert recorded["not_in_built"] == ["cookbook"]
 
 
 def test_a_chain_is_recorded_as_links_rather_than_declarations():
     # A declaration holds a live cookbook and a directory on this machine; a
-    # record holds the two strings naming which recipe served.
+    # record holds what names the recipe and what it holds.
     recorded = (
         DependencyResolution()
-        .settle_recipe(make_chain(("@boost", "acme"), ("@boost", "base")))
+        .settle_recipe(
+            make_chain(
+                make_declaration("@boost", "acme", digest="aa11", revision="c0ffee1"),
+                make_declaration("@boost", "base", digest="bb22", revision="deadbee"),
+            )
+        )
         .to_dict()
     )
 
     assert recorded["recipe"] == [
-        {"name": "@boost", "cookbook": "acme"},
-        {"name": "@boost", "cookbook": "base"},
+        {
+            "name": "@boost",
+            "cookbook": "acme",
+            "digest": "aa11",
+            "revision": "c0ffee1",
+            "not_in_built": ["cookbook", "revision"],
+        },
+        {
+            "name": "@boost",
+            "cookbook": "base",
+            "digest": "bb22",
+            "revision": "deadbee",
+            "not_in_built": ["cookbook", "revision"],
+        },
     ]
 
 
 def test_a_recorded_chain_round_trips():
-    resolved = DependencyResolution().settle_recipe(make_chain(("@boost", "base")))
+    resolved = DependencyResolution().settle_recipe(
+        make_chain(make_declaration("@boost", "base"))
+    )
 
     assert DependencyResolution.from_dict(resolved.to_dict()) == resolved
 

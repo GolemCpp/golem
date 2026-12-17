@@ -5,6 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from golemcpp.golem.declared_recipe import DeclaredRecipe
+from golemcpp.golem.resolved_version import ResolvedVersion
+from golemcpp.golem.source import Source
 from golemcpp.golem.source_id import SourceId
 
 
@@ -117,3 +119,72 @@ def test_a_manifest_golem_cannot_read_is_refused_naming_the_recipe(tmp_path):
         read(cookbook)
 
     assert "recipe '@json' in cookbook 'base'" in str(refusal.value)
+
+
+def make_cached_cookbook(tmp_path, source=None):
+    """A cookbook as the cache hands one over, holding one recipe."""
+    cookbook = make_recipe(tmp_path, manifest={"locator": "https://host/json.git"})
+
+    if source is None:
+        source = Source.for_repository(
+            "https://github.com/golemcpp/recipes.git",
+            ResolvedVersion(revision="e8fbcc1"),
+        )
+
+    return SimpleNamespace(
+        source_path=cookbook.source_path,
+        cache_key="base",
+        resource=SimpleNamespace(locator=source.locator, source=source),
+    )
+
+
+def test_a_declaration_names_which_revision_of_the_cookbook_was_read(tmp_path):
+    assert read(make_cached_cookbook(tmp_path)).cookbook_revision == "e8fbcc1"
+
+
+def test_a_cookbook_read_out_of_a_directory_has_no_revision(tmp_path):
+    # Which is where recipes are written, so it is the cookbook an author edits.
+    cookbook = make_cached_cookbook(
+        tmp_path, source=Source.for_directory("file:///srv/book")
+    )
+
+    assert read(cookbook).cookbook_revision == ""
+
+
+def test_a_recipe_is_digested_by_everything_it_holds(tmp_path):
+    cookbook = make_cached_cookbook(tmp_path)
+    held = read(cookbook).make_content_digest()
+
+    assert read(cookbook).make_content_digest() == held
+
+    (tmp_path / "source" / "@json" / "golemfile.py").write_text(
+        "def configure(p): pass"
+    )
+
+    assert read(cookbook).make_content_digest() != held
+
+
+def test_an_edited_manifest_is_an_edited_recipe(tmp_path):
+    # Its locators and mirrors decide what gets fetched, therefore a build
+    # asking for the recipe is named after them too.
+    cookbook = make_cached_cookbook(tmp_path)
+    held = read(cookbook).make_content_digest()
+
+    (tmp_path / "source" / "@json" / "recipe.json").write_text(
+        json.dumps({"locator": "https://mirror/json.git"})
+    )
+
+    assert read(cookbook).make_content_digest() != held
+
+
+def test_a_recipe_digest_leaves_out_what_an_import_wrote(tmp_path):
+    # Golem imports the project file a recipe holds, and Python caches the
+    # bytecode beside it. A digest reading it would move with the interpreter.
+    cookbook = make_cached_cookbook(tmp_path)
+    held = read(cookbook).make_content_digest()
+
+    cached = tmp_path / "source" / "@json" / "__pycache__"
+    cached.mkdir()
+    (cached / "golemfile.cpython-313.pyc").write_bytes(b"\x00\x01\x02")
+
+    assert read(cookbook).make_content_digest() == held

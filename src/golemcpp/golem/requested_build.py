@@ -21,9 +21,16 @@ import json
 from dataclasses import dataclass
 from dataclasses import field
 
+from golemcpp.golem import lock_built_digest
 from golemcpp.golem import safe_part
 from golemcpp.golem import source
 from golemcpp.golem import source_location
+
+# Excluded fields from the 'built' digest, which is meant to uniquely identify a build:
+# - 'location' is user-defined, it can vary, BuildResolution holds the resolved
+#   location.
+# - 'version_regex' is just a helper, BuildResolution holds the resolved version.
+NOT_IN_BUILT = ("location", "version_regex")
 
 
 @dataclass(frozen=True)
@@ -57,7 +64,7 @@ class RequestedBuild:
             recorded["configuration"] = self.configuration
         if self.options:
             recorded["options"] = self.options
-        return recorded
+        return lock_built_digest.declare(recorded, NOT_IN_BUILT)
 
     @classmethod
     def from_dict(cls, data: dict) -> "RequestedBuild":
@@ -73,16 +80,23 @@ class RequestedBuild:
         )
 
     def canonical(self) -> str:
-        """Render the canonical shape of a request to build the id."""
-        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        """
+        Render the canonical shape of a request to build the id.
+
+        The `NOT_IN_BUILT` member is not part of this shape, because it is not part of
+        the request. It's just a technical field that names the noisy fields to help
+        uniquely identify the build.
+        """
+        recorded = self.to_dict()
+        recorded.pop(lock_built_digest.NOT_IN_BUILT, None)
+        return json.dumps(recorded, sort_keys=True, separators=(",", ":"))
 
     @property
     def id(self) -> str:
         """
         Get the digest identifying this request.
 
-        Derived, never authoritative: a lock writes it beside the request so a
-        dependency is one token, and checks it on read.
+        Derived from the request, it identifies dependencies in a lock by what's asked.
         """
         return safe_part.digest(self.canonical())
 

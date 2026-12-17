@@ -45,7 +45,9 @@ This has benefits for Golem's model. It allows the following:
 3. `id` and `built` are derived, recomputable from the rest of the file:
 
 - `id`, so a dependency is one token, one read to check all of what it involves.
+  - A digest of the request whole.
 - `built`, so a build reads its directory's name off the entry directly.
+  - A digest of what uniquely identifies the build. (see `lock_built_digest`)
 """
 
 import json
@@ -55,7 +57,7 @@ from dataclasses import field
 from dataclasses import replace
 
 from golemcpp.golem import condition
-from golemcpp.golem import safe_part
+from golemcpp.golem import lock_built_digest
 from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem.requested_build import RequestedBuild
 
@@ -209,36 +211,27 @@ class Lock:
     def settle_built(self, entry_id: str, record) -> None:
         """
         Name the build directory of an entry by digesting the record of what it was
-        asked.
-
-        The record is digested canonically, so the same one written in another order
-        names one build.
+        asked. (see `lock_built_digest`)
         """
-        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"))
         self.entries[entry_id] = replace(
-            self.entries[entry_id], built=safe_part.digest(canonical)
+            self.entries[entry_id], built=lock_built_digest.digest_record(record)
         )
 
-    def make_asked_record(self, entry_id: str, context: dict, overrides) -> dict:
+    def make_asked_record(self, entry_id: str, context: dict) -> dict:
         """
         Make a record of what's asked on the dependency we are resolving.
 
-        It represents what the parent project writes under the dependency's build
-        directory, but in canonical form.
-
-        This carries all of what's asked on the dependency that the slug in the cache
-        doesn't carry. It is meant to complement the slug for the last, most specific,
-        bits of what's asked.
+        It is the entry whole, less the two digests of it, `id` and `built`, and
+        the lock of everything below it.
         """
         entry = self.entries[entry_id]
         return {
-            "configuration": entry.request.configuration,
-            "options": entry.request.options,
-            "lock": Lockfile(locks=[self.subtree(entry_id, context)]).to_dict(),
-            "overrides": overrides,
+            "request": entry.request.to_dict(),
+            "resolved": entry.resolved.to_dict(),
+            "lock": self.subtree(entry_id, context).to_dict(),
         }
 
-    def settle_built_entries(self, context: dict, overrides) -> None:
+    def settle_built_entries(self, context: dict) -> None:
         """
         Compute the name the build directory of every entry, leaves first.
 
@@ -246,9 +239,7 @@ class Lock:
         a leaf is named before whatever asks for it.
         """
         for entry_id in reversed(self.reachable(self.dependencies)):
-            self.settle_built(
-                entry_id, self.make_asked_record(entry_id, context, overrides)
-            )
+            self.settle_built(entry_id, self.make_asked_record(entry_id, context))
 
     def merge(self, other: "Lock") -> None:
         """
