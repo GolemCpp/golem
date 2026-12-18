@@ -76,7 +76,7 @@ def test_the_found_toolchain_is_read_from_what_the_probe_left():
 def test_the_environment_holds_the_compiler_and_nothing_else():
     # Everything a configure probes is absent, and waf's ConfigSet reads an
     # absent value as empty rather than failing, which is what condition
-    # evaluation and the build slug rely on.
+    # evaluation and the build profile rely on.
     env = ResolvedToolchain(compiler="gcc-15.2.0", arch="x86_64").environment()
 
     assert env.CXX_NAME == "gcc"
@@ -93,7 +93,7 @@ def test_a_toolchain_agreeing_with_its_parent_has_no_disagreement():
 
 
 def test_another_patch_level_is_another_compiler():
-    # The slug embeds the full version, so exactness is the rule.
+    # The build profile embeds the full version, so exactness is the rule.
     told = ResolvedToolchain(compiler="gcc-15.2.0", arch="x86_64")
     found = ResolvedToolchain(compiler="gcc-15.2.1", arch="x86_64")
 

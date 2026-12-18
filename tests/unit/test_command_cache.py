@@ -11,7 +11,7 @@ from golemcpp.golem import cache_configuration
 from golemcpp.golem import resource_manifest
 from golemcpp.golem import command_cache
 from golemcpp.golem import helpers
-from golemcpp.golem.build_slug import BuildSlug
+from golemcpp.golem.build_profile import BuildProfile
 
 
 def days_ago(days) -> str:
@@ -667,8 +667,8 @@ def test_purge_removes_legacy_flat_entry(capsys, tmp_path):
 # -- the two levels under a resource root -----------------------------------
 
 
-def make_slug():
-    return BuildSlug(
+def make_build_profile():
+    return BuildProfile(
         osystem="linux",
         arch="x86_64",
         compiler="gcc-15.2.0",
@@ -679,15 +679,17 @@ def make_slug():
     )
 
 
-def seed_slug(resource_root, name=None, identified=True, builds=()):
-    """Make a slug directory with the builds under it, as a build leaves them."""
-    slug_root = os.path.join(resource_root, name or str(make_slug()))
-    os.makedirs(slug_root, exist_ok=True)
+def seed_build_profile(resource_root, name=None, identified=True, builds=()):
+    """Make a build profile directory with its builds, as a build leaves them."""
+    build_profile_root = os.path.join(resource_root, name or str(make_build_profile()))
+    os.makedirs(build_profile_root, exist_ok=True)
     if identified:
-        build_manifest.SlugManifest.create(make_slug()).write_to_root(slug_root)
+        build_manifest.BuildProfileManifest.create(make_build_profile()).write_to_root(
+            build_profile_root
+        )
 
     for built, last_used in builds:
-        build_root = os.path.join(slug_root, built)
+        build_root = os.path.join(build_profile_root, built)
         os.makedirs(build_root, exist_ok=True)
         with open(
             os.path.join(build_root, "payload"), "w", encoding="utf-8"
@@ -698,7 +700,7 @@ def seed_slug(resource_root, name=None, identified=True, builds=()):
             manifest.last_used_at = last_used
         manifest.write_to_root(build_root)
 
-    return slug_root
+    return build_profile_root
 
 
 def seed_resource_with_builds(cache_root, name, builds, last_used=None):
@@ -709,7 +711,7 @@ def seed_resource_with_builds(cache_root, name, builds, last_used=None):
         kind=resource_manifest.ResourceKind.DEPENDENCY,
         last_used=last_used,
     )
-    seed_slug(resource_root, builds=builds)
+    seed_build_profile(resource_root, builds=builds)
     return resource_root
 
 
@@ -720,16 +722,18 @@ def test_unidentified_reports_a_build_directory_without_a_manifest(capsys, tmp_p
         "@a@@h#1",
         kind=resource_manifest.ResourceKind.DEPENDENCY,
     )
-    slug_root = seed_slug(resource_root, builds=[("c02d5f88", days_ago(1))])
-    os.makedirs(os.path.join(slug_root, "9e71b04a"), exist_ok=True)
+    build_profile_root = seed_build_profile(
+        resource_root, builds=[("c02d5f88", days_ago(1))]
+    )
+    os.makedirs(os.path.join(build_profile_root, "9e71b04a"), exist_ok=True)
 
     assert run(tmp_path, "unidentified") == 0
 
     printed = capsys.readouterr().out
     assert "Unidentified build directories" in printed
-    assert os.path.join(slug_root, "9e71b04a") in printed
+    assert os.path.join(build_profile_root, "9e71b04a") in printed
     # The build that carries a manifest stays out of the list.
-    assert os.path.join(slug_root, "c02d5f88") not in printed
+    assert os.path.join(build_profile_root, "c02d5f88") not in printed
 
 
 def test_unidentified_reports_a_level_still_being_written(capsys, tmp_path):
@@ -739,7 +743,7 @@ def test_unidentified_reports_a_level_still_being_written(capsys, tmp_path):
         "@a@@h#1",
         kind=resource_manifest.ResourceKind.DEPENDENCY,
     )
-    staging = seed_slug(resource_root, name=str(make_slug()) + ".tmp")
+    staging = seed_build_profile(resource_root, name=str(make_build_profile()) + ".tmp")
 
     assert run(tmp_path, "unidentified") == 0
 
@@ -755,31 +759,31 @@ def test_purge_older_than_removes_the_builds_nothing_has_used(capsys, tmp_path):
         builds=[("c02d5f88", days_ago(200)), ("9e71b04a", days_ago(1))],
         last_used=days_ago(1),
     )
-    slug_root = os.path.join(resource_root, str(make_slug()))
+    build_profile_root = os.path.join(resource_root, str(make_build_profile()))
 
     assert run(tmp_path, "purge", "--older-than=90d", "--yes") == 0
 
     printed = capsys.readouterr().out
     assert "build directories" in printed
-    assert not os.path.exists(os.path.join(slug_root, "c02d5f88"))
-    assert os.path.isdir(os.path.join(slug_root, "9e71b04a"))
-    # One build is still in use, so the resource and the slug both stay.
+    assert not os.path.exists(os.path.join(build_profile_root, "c02d5f88"))
+    assert os.path.isdir(os.path.join(build_profile_root, "9e71b04a"))
+    # One build is still in use, so the resource and the build profile both stay.
     assert os.path.isdir(resource_root)
-    assert os.path.isdir(slug_root)
+    assert os.path.isdir(build_profile_root)
 
 
-def test_purge_older_than_removes_a_slug_left_empty_by_its_builds(tmp_path):
+def test_purge_older_than_removes_a_build_profile_left_empty_by_its_builds(tmp_path):
     resource_root = seed_resource_with_builds(
         str(tmp_path),
         "@a@@h#1",
         builds=[("c02d5f88", days_ago(200)), ("9e71b04a", days_ago(200))],
         last_used=days_ago(1),
     )
-    slug_root = os.path.join(resource_root, str(make_slug()))
+    build_profile_root = os.path.join(resource_root, str(make_build_profile()))
 
     assert run(tmp_path, "purge", "--older-than=90d", "--yes") == 0
 
-    assert not os.path.exists(slug_root)
+    assert not os.path.exists(build_profile_root)
     assert os.path.isdir(resource_root)
 
 
@@ -807,5 +811,5 @@ def test_a_long_listing_prints_what_the_builds_were_configured_for(capsys, tmp_p
     assert run(tmp_path, "list", "--long") == 0
 
     printed = capsys.readouterr().out
-    assert "built for  {}".format(make_slug()) in printed
+    assert "built for  {}".format(make_build_profile()) in printed
     assert "c02d5f88" in printed

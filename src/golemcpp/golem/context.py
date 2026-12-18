@@ -47,7 +47,7 @@ from golemcpp.golem.project import Project
 from golemcpp.golem.build_arguments import BuildArguments
 from golemcpp.golem.dependency import Dependency
 from golemcpp.golem import dependency_reference
-from golemcpp.golem import build_slug
+from golemcpp.golem import build_profile
 from golemcpp.golem import target_platform
 from golemcpp.golem import target_resolver
 from golemcpp.golem import resolved_toolchain
@@ -752,8 +752,8 @@ class Context:
         """
         Write under a dependency's build directory what it is asked.
 
-        The build and slug manifests are written last, the build's before the
-        slug's, so a slug is never stamped older than what it holds.
+        The build and build profile manifests are written last, the build's before the
+        build profile's, so a build profile is never stamped older than what it holds.
         """
         entry_id = self.make_requested_build_for(dep).id
         asked = os.path.join(build_location, "golem", "asked")
@@ -767,21 +767,24 @@ class Context:
         build_manifest.BuildManifest.create(self.lock.entries[entry_id]).write_to_root(
             build_location
         )
-        self.write_slug_manifest(dep)
+        self.write_build_profile_manifest(dep)
 
-    def write_slug_manifest(self, dep):
+    def write_build_profile_manifest(self, dep):
         """
-        Write what the builds under a dependency's slug are configured for.
+        Write what the builds under a dependency's build profile are configured for.
 
         Whoever first needs the directory writes it.
         """
-        slug_location = self.get_dep_slug_location(dep)
-        if build_manifest.SlugManifest.read_from_root(slug_location) is not None:
+        build_profile_location = self.get_dep_build_profile_location(dep)
+        if (
+            build_manifest.BuildProfileManifest.read_from_root(build_profile_location)
+            is not None
+        ):
             return
 
-        build_manifest.SlugManifest.create(self.make_build_slug(dep)).write_to_root(
-            slug_location
-        )
+        build_manifest.BuildProfileManifest.create(
+            self.make_build_profile(dep)
+        ).write_to_root(build_profile_location)
 
     def get_project_dir(self):
         return self.context.options.project_dir
@@ -1133,7 +1136,7 @@ class Context:
         dependency's resolve where the values are provided by the consumer.
 
         Falling back to the request or the host would be wrong and poison silently the
-        cache slug.
+        cache build profile.
         """
         resolved = self.context.options.resolved_arch
         if not resolved:
@@ -2005,10 +2008,10 @@ class Context:
         """
         Record that this project used a dependency, at every level naming it.
 
-        This touches the build, then the slug, then the resource, in the same call
-        and in that order. Therefore a resource is never older than the slug, and a
-        slug is never older than its builds. A stale at a certain level then means
-        every build under it is stale too.
+        This touches the build, then the build profile, then the resource, in the
+        same call and in that order. Therefore a resource is never older than the
+        build profile, and a build profile is never older than its builds. A stale
+        at a certain level then means every build under it is stale too.
 
         A read-only location records nothing.
         """
@@ -2020,7 +2023,9 @@ class Context:
             return
 
         build_manifest.BuildManifest.touch(self.get_dep_build_location(dep))
-        build_manifest.SlugManifest.touch(self.get_dep_slug_location(dep))
+        build_manifest.BuildProfileManifest.touch(
+            self.get_dep_build_profile_location(dep)
+        )
         resource_manifest.ResourceManifest.touch(cached_resource.path)
 
     def dep_system(self, context, libs):
@@ -2110,14 +2115,14 @@ class Context:
                 "Error: run golem resolve first! The lock does not answer {} as "
                 "asked".format(dep.get_display_name())
             )
-        return os.path.join(self.get_dep_slug_location(dep), entry.built)
+        return os.path.join(self.get_dep_build_profile_location(dep), entry.built)
 
-    def get_dep_slug_location(self, dep):
+    def get_dep_build_profile_location(self, dep):
         """
         Get where the builds sit for this dependency.
         """
-        return get_cache_manager(self.cache_configuration).make_slug_directory(
-            self.get_dep_location(dep), self.make_build_slug(dep)
+        return get_cache_manager(self.cache_configuration).make_build_profile_directory(
+            self.get_dep_location(dep), self.make_build_profile(dep)
         )
 
     def make_dep_artifact_subpath(self, export, target_name, source_location=None):
@@ -5218,11 +5223,11 @@ class Context:
         if self.context.options.force_version:
             self.version.force_version(self.context.options.force_version)
 
-    def make_build_slug(self, dep=None):
+    def make_build_profile(self, dep=None):
         """
         Make what a build is configured for, as one value.
         """
-        return build_slug.BuildSlug(
+        return build_profile.BuildProfile(
             osystem=self.osname(),
             arch=self.get_arch(),
             # CXX_NAME with CC_VERSION reads mismatched

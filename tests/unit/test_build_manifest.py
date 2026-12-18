@@ -3,11 +3,11 @@ import os
 from types import SimpleNamespace
 
 from golemcpp.golem import build_manifest
-from golemcpp.golem.build_slug import BuildSlug
+from golemcpp.golem.build_profile import BuildProfile
 
 
-def make_slug(variant="debug"):
-    return BuildSlug(
+def make_build_profile(variant="debug"):
+    return BuildProfile(
         osystem="linux",
         arch="x86_64",
         compiler="gcc-15.2.0",
@@ -32,14 +32,16 @@ def make_entry(entry_id="7f03b2d1", built="c02d5f88"):
     )
 
 
-def test_a_slug_manifest_records_every_field_of_its_slug(tmp_path):
+def test_a_build_profile_manifest_records_all_seven_fields(tmp_path):
     # A minimized name renders none of them, so the file is the only record of
     # what the builds under it were configured for.
-    build_manifest.SlugManifest.create(make_slug()).write_to_root(str(tmp_path))
+    build_manifest.BuildProfileManifest.create(make_build_profile()).write_to_root(
+        str(tmp_path)
+    )
 
-    read = build_manifest.SlugManifest.read_from_root(str(tmp_path))
+    read = build_manifest.BuildProfileManifest.read_from_root(str(tmp_path))
 
-    assert BuildSlug.from_dict(read.slug) == make_slug()
+    assert BuildProfile.from_dict(read.build_profile) == make_build_profile()
     assert read.created_at
     assert read.last_used_at == read.created_at
 
@@ -58,26 +60,30 @@ def test_a_build_manifest_records_the_entry_and_the_path_of_the_lock(tmp_path):
     assert read.lock == "golem/asked/golemfile.lock"
 
 
-def test_a_slug_manifest_is_not_read_as_a_build_manifest(tmp_path):
+def test_a_build_profile_manifest_is_not_read_as_a_build_manifest(tmp_path):
     # Both files are called `manifest.json`, so a reader opens the one name and
     # the file itself records which level wrote it.
-    build_manifest.SlugManifest.create(make_slug()).write_to_root(str(tmp_path))
+    build_manifest.BuildProfileManifest.create(make_build_profile()).write_to_root(
+        str(tmp_path)
+    )
 
     assert os.path.isfile(os.path.join(str(tmp_path), "manifest.json"))
     assert build_manifest.BuildManifest.read_from_root(str(tmp_path)) is None
 
 
 def test_a_level_with_no_manifest_is_unidentified(tmp_path):
-    assert build_manifest.SlugManifest.read_from_root(str(tmp_path)) is None
+    assert build_manifest.BuildProfileManifest.read_from_root(str(tmp_path)) is None
     assert build_manifest.BuildManifest.read_from_root(str(tmp_path)) is None
 
 
 def test_a_manifest_of_another_version_is_unidentified(tmp_path):
     path = os.path.join(str(tmp_path), build_manifest.MANIFEST_FILENAME)
     with open(path, "w", encoding="utf-8") as fileout:
-        json.dump({"kind": "slug", "version": 99, "slug": {}}, fileout)
+        json.dump(
+            {"kind": "build_profile", "version": 99, "build_profile": {}}, fileout
+        )
 
-    assert build_manifest.SlugManifest.read_from_root(str(tmp_path)) is None
+    assert build_manifest.BuildProfileManifest.read_from_root(str(tmp_path)) is None
 
 
 def test_a_manifest_that_is_not_json_is_unidentified(tmp_path):
@@ -85,7 +91,7 @@ def test_a_manifest_that_is_not_json_is_unidentified(tmp_path):
     with open(path, "w", encoding="utf-8") as fileout:
         fileout.write("half a man")
 
-    assert build_manifest.SlugManifest.read_from_root(str(tmp_path)) is None
+    assert build_manifest.BuildProfileManifest.read_from_root(str(tmp_path)) is None
 
 
 def test_touching_a_level_moves_only_its_last_used_at(tmp_path):

@@ -14,7 +14,7 @@ questions and turns the answers into one of four outcomes.
 - They disagree, but a flag reaches what was asked and a build proves it.
 - They disagree and nothing bridges it, which is an error.
 - Nothing named a target at all, which is an error, since naming one here
-  would be a guess and it would end up in a build slug.
+  would be a guess and it would end up in a build profile.
 """
 
 import os
@@ -248,7 +248,7 @@ class TargetResolver:
             raise RuntimeError(
                 "Cannot tell what architecture this build is for: the compiler "
                 "did not say, and none was asked for with --arch. Naming one "
-                "here would be a guess, and it would end up in the build slug "
+                "here would be a guess, and it would end up in the build profile "
                 "and in what the artifact advertises about itself."
             )
 

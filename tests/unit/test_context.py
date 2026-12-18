@@ -38,7 +38,7 @@ from golemcpp.golem.overrides_record import OverrideEffect
 from golemcpp.golem.overrides_record import OverridesRecord
 from golemcpp.golem import build_manifest
 from golemcpp.golem import overrides_record
-from golemcpp.golem.build_slug import BuildSlug
+from golemcpp.golem.build_profile import BuildProfile
 from golemcpp.golem.requested_build import RequestedBuild
 from golemcpp.golem.source_id import SourceId
 from golemcpp.golem.project import Project
@@ -351,19 +351,19 @@ def test_restore_options_env_upgrades_legacy_runtime_option():
     assert "runtime_variant" in restored
 
 
-def test_the_slug_carries_runtime_variant_on_every_platform():
+def test_the_build_profile_carries_runtime_variant_on_every_platform():
     # It used to appear on Windows alone. Dropping it elsewhere would let two
     # artifacts built against different CRTs share a directory.
     windows = make_runtime_context(runtime_variant="release")
-    assert str(windows.make_build_slug()) == "windows~x86_64~msvc-19.44~sh~r~sh~d"
+    assert str(windows.make_build_profile()) == "windows~x86_64~msvc-19.44~sh~r~sh~d"
 
     linux = make_runtime_context(runtime_variant="release")
     linux.osname = lambda: "linux"
     linux.compiler = lambda: "gcc-13.4.0"
-    assert str(linux.make_build_slug()) == "linux~x86_64~gcc-13.4.0~sh~r~sh~d"
+    assert str(linux.make_build_profile()) == "linux~x86_64~gcc-13.4.0~sh~r~sh~d"
 
 
-def test_the_slug_names_the_architecture_rather_than_a_word_size():
+def test_the_build_profile_names_the_architecture_rather_than_a_word_size():
     # The Windows branch read '64' if x86_64 else '32', so aarch64 and i686
     # produced one directory for two incompatible builds.
     arm = make_runtime_context(arch="aarch64")
@@ -371,12 +371,12 @@ def test_the_slug_names_the_architecture_rather_than_a_word_size():
     x86 = make_runtime_context(arch="i686")
     x86.compiler = lambda: "msvc-19.44"
 
-    assert arm.make_build_slug() != x86.make_build_slug()
-    assert arm.make_build_slug().arch == "aarch64"
-    assert x86.make_build_slug().arch == "i686"
+    assert arm.make_build_profile() != x86.make_build_profile()
+    assert arm.make_build_profile().arch == "aarch64"
+    assert x86.make_build_profile().arch == "i686"
 
 
-def test_a_dependency_gets_its_own_slug():
+def test_a_dependency_gets_its_own_build_profile():
     # Every field but the toolchain's may differ per dependency, which is what
     # the dep argument threads through.
     context = make_runtime_context(variant="debug")
@@ -387,7 +387,7 @@ def test_a_dependency_gets_its_own_slug():
         variant=["release"],
     )
 
-    assert str(context.make_build_slug(dep)) == "windows~x86_64~msvc-19.44~st~r~st~r"
+    assert str(context.make_build_profile(dep)) == "windows~x86_64~msvc-19.44~st~r~st~r"
 
 
 # The remote a project is exported under, which names the `conf` subtree its
@@ -675,7 +675,7 @@ def test_restore_normalizes_both_the_request_and_the_resolved_identity():
 def test_an_env_with_no_resolved_identity_is_not_given_one():
     # An env saved before resolution existed gets no invented value: reading
     # the target raises and asks for a reconfigure, rather than a guessed
-    # architecture reaching a build slug.
+    # architecture reaching a build profile.
     context = make_runtime_context()
     context.context.env = SimpleNamespace(
         OPTIONS=json.dumps(
@@ -2783,7 +2783,7 @@ def make_lock_entry():
 
 
 def make_dep_of_a_build():
-    """Make a dependency asking for nothing, so its slug is the build's own."""
+    """Make a dependency asking for nothing, so its build profile is the build's own."""
     return SimpleNamespace(
         runtime_link=None, runtime_variant=None, link=None, variant=None
     )
@@ -2809,24 +2809,30 @@ def make_context_over_a_build(tmp_path, entry, is_read_only=False):
     context = make_runtime_context(runtime_variant="release")
     context.lock = Lock(entries={entry.id: entry})
     context.make_requested_build_for = lambda dep: entry.request
-    context.get_dep_slug_location = lambda dep: str(tmp_path / "slug")
-    context.get_dep_build_location = lambda dep: str(tmp_path / "slug" / entry.built)
+    context.get_dep_build_profile_location = lambda dep: str(tmp_path / "build_profile")
+    context.get_dep_build_location = lambda dep: str(
+        tmp_path / "build_profile" / entry.built
+    )
     context.get_overrides_record = lambda: overrides_record.OverridesRecord()
     return context
 
 
-def test_a_build_directory_and_the_slug_over_it_each_get_a_manifest(tmp_path):
+def test_a_build_directory_and_the_build_profile_over_it_each_get_a_manifest(tmp_path):
     # Golem reads each level by opening one well-known file at its root, never by
     # looking at what sits inside it.
     entry = make_lock_entry()
     context = make_context_over_a_build(tmp_path, entry)
-    build_location = str(tmp_path / "slug" / entry.built)
+    build_location = str(tmp_path / "build_profile" / entry.built)
 
     context.write_asked_record(dep=make_dep_of_a_build(), build_location=build_location)
 
-    slug = build_manifest.SlugManifest.read_from_root(str(tmp_path / "slug"))
+    profile_manifest = build_manifest.BuildProfileManifest.read_from_root(
+        str(tmp_path / "build_profile")
+    )
     built = build_manifest.BuildManifest.read_from_root(build_location)
-    assert BuildSlug.from_dict(slug.slug) == context.make_build_slug(None)
+    assert BuildProfile.from_dict(
+        profile_manifest.build_profile
+    ) == context.make_build_profile(None)
     assert (built.id, built.built) == (entry.id, entry.built)
     assert built.request == entry.request.to_dict()
     assert built.resolved == entry.resolved.to_dict()
@@ -2835,23 +2841,25 @@ def test_a_build_directory_and_the_slug_over_it_each_get_a_manifest(tmp_path):
 
 
 def test_a_level_is_never_stamped_older_than_what_sits_under_it(tmp_path):
-    # A container is never older than what it contains, so a stale slug means
+    # A container is never older than what it contains, so a stale build profile means
     # every build under it is stale too. The build is written and touched first
     # for that, each timestamp being taken as it is written.
     entry = make_lock_entry()
     context = make_context_over_a_build(tmp_path, entry)
     cached_resource = make_cached_resource_of_a_build(tmp_path)
-    build_location = str(tmp_path / "slug" / entry.built)
+    build_location = str(tmp_path / "build_profile" / entry.built)
 
     context.write_asked_record(dep=make_dep_of_a_build(), build_location=build_location)
 
-    slug = build_manifest.SlugManifest.read_from_root(str(tmp_path / "slug"))
+    build_profile = build_manifest.BuildProfileManifest.read_from_root(
+        str(tmp_path / "build_profile")
+    )
     built = build_manifest.BuildManifest.read_from_root(build_location)
-    assert slug.last_used_at >= built.last_used_at
+    assert build_profile.last_used_at >= built.last_used_at
 
     for root, cls in (
         (build_location, build_manifest.BuildManifest),
-        (str(tmp_path / "slug"), build_manifest.SlugManifest),
+        (str(tmp_path / "build_profile"), build_manifest.BuildProfileManifest),
         (str(tmp_path), ResourceManifest),
     ):
         written = cls.read_from_root(root)
@@ -2861,41 +2869,48 @@ def test_a_level_is_never_stamped_older_than_what_sits_under_it(tmp_path):
     context.touch_what_a_dependency_uses(make_dep_of_a_build(), cached_resource)
 
     resource = ResourceManifest.read_from_root(str(tmp_path))
-    slug = build_manifest.SlugManifest.read_from_root(str(tmp_path / "slug"))
+    build_profile = build_manifest.BuildProfileManifest.read_from_root(
+        str(tmp_path / "build_profile")
+    )
     built = build_manifest.BuildManifest.read_from_root(build_location)
-    assert resource.last_used_at >= slug.last_used_at >= built.last_used_at
+    assert resource.last_used_at >= build_profile.last_used_at >= built.last_used_at
 
 
-def test_a_slug_that_already_has_a_manifest_is_left_alone(tmp_path):
+def test_a_build_profile_that_already_has_a_manifest_is_left_alone(tmp_path):
     # The first project needing the directory writes it, and nobody writes it
     # twice.
     entry = make_lock_entry()
     context = make_context_over_a_build(tmp_path, entry)
-    context.write_slug_manifest(dep=make_dep_of_a_build())
-    written = build_manifest.SlugManifest.read_from_root(str(tmp_path / "slug"))
+    context.write_build_profile_manifest(dep=make_dep_of_a_build())
+    written = build_manifest.BuildProfileManifest.read_from_root(
+        str(tmp_path / "build_profile")
+    )
 
-    context.write_slug_manifest(dep=make_dep_of_a_build())
+    context.write_build_profile_manifest(dep=make_dep_of_a_build())
 
     assert (
-        build_manifest.SlugManifest.read_from_root(str(tmp_path / "slug")).created_at
+        build_manifest.BuildProfileManifest.read_from_root(
+            str(tmp_path / "build_profile")
+        ).created_at
         == written.created_at
     )
 
 
 def test_using_a_dependency_is_recorded_at_every_level_naming_it(tmp_path):
     # The three levels are touched in the same call, so a resource is never older
-    # than its slugs and a slug never older than its builds.
+    # than its build profiles and a build profile never older than its builds.
     entry = make_lock_entry()
     context = make_context_over_a_build(tmp_path, entry)
     cached_resource = make_cached_resource_of_a_build(tmp_path)
     context.write_asked_record(
-        dep=make_dep_of_a_build(), build_location=str(tmp_path / "slug" / entry.built)
+        dep=make_dep_of_a_build(),
+        build_location=str(tmp_path / "build_profile" / entry.built),
     )
     long_ago = "2020-01-01T00:00:00+00:00"
     for cls, root in (
         (ResourceManifest, str(tmp_path)),
-        (build_manifest.SlugManifest, str(tmp_path / "slug")),
-        (build_manifest.BuildManifest, str(tmp_path / "slug" / entry.built)),
+        (build_manifest.BuildProfileManifest, str(tmp_path / "build_profile")),
+        (build_manifest.BuildManifest, str(tmp_path / "build_profile" / entry.built)),
     ):
         written = cls.read_from_root(root)
         written.last_used_at = long_ago
@@ -2905,12 +2920,14 @@ def test_using_a_dependency_is_recorded_at_every_level_naming_it(tmp_path):
 
     assert ResourceManifest.read_from_root(str(tmp_path)).last_used_at > long_ago
     assert (
-        build_manifest.SlugManifest.read_from_root(str(tmp_path / "slug")).last_used_at
+        build_manifest.BuildProfileManifest.read_from_root(
+            str(tmp_path / "build_profile")
+        ).last_used_at
         > long_ago
     )
     assert (
         build_manifest.BuildManifest.read_from_root(
-            str(tmp_path / "slug" / entry.built)
+            str(tmp_path / "build_profile" / entry.built)
         ).last_used_at
         > long_ago
     )
@@ -2921,12 +2938,13 @@ def test_nothing_is_recorded_in_a_read_only_cache(tmp_path):
     context = make_context_over_a_build(tmp_path, entry)
     cached_resource = make_cached_resource_of_a_build(tmp_path, is_read_only=True)
     context.write_asked_record(
-        dep=make_dep_of_a_build(), build_location=str(tmp_path / "slug" / entry.built)
+        dep=make_dep_of_a_build(),
+        build_location=str(tmp_path / "build_profile" / entry.built),
     )
     long_ago = "2020-01-01T00:00:00+00:00"
     for cls, root in (
         (ResourceManifest, str(tmp_path)),
-        (build_manifest.SlugManifest, str(tmp_path / "slug")),
+        (build_manifest.BuildProfileManifest, str(tmp_path / "build_profile")),
     ):
         written = cls.read_from_root(root)
         written.last_used_at = long_ago
@@ -2936,7 +2954,9 @@ def test_nothing_is_recorded_in_a_read_only_cache(tmp_path):
 
     assert ResourceManifest.read_from_root(str(tmp_path)).last_used_at == long_ago
     assert (
-        build_manifest.SlugManifest.read_from_root(str(tmp_path / "slug")).last_used_at
+        build_manifest.BuildProfileManifest.read_from_root(
+            str(tmp_path / "build_profile")
+        ).last_used_at
         == long_ago
     )
 
@@ -2951,4 +2971,9 @@ def test_a_build_the_lock_does_not_name_records_nothing(tmp_path):
         make_dep_of_a_build(), make_cached_resource_of_a_build(tmp_path)
     )
 
-    assert build_manifest.SlugManifest.read_from_root(str(tmp_path / "slug")) is None
+    assert (
+        build_manifest.BuildProfileManifest.read_from_root(
+            str(tmp_path / "build_profile")
+        )
+        is None
+    )

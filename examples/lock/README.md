@@ -53,7 +53,7 @@ The diamond is formed with both `logger` and `metrics` entries having for depend
 
 `logger` and `metrics` carry the same `built` here, because neither is given a configuration, an option or an override, and both ask for the same `formatter`. But their parent directories are different.
 
-Each dependency was built in the cache, under its own key, its own build slug and the `built` name the lock holds for it. You can inspect what it looks like in the `cache` directory at the root of the project:
+Each dependency was built in the cache, under its own key, its own build profile and the `built` name the lock holds for it. You can inspect what it looks like in the `cache` directory at the root of the project:
 
 ```text
 cache/<key>/linux~x86_64~gcc-15.2.0~sh~d~st~d/<built>/
@@ -65,7 +65,7 @@ cache/<key>/linux~x86_64~gcc-15.2.0~sh~d~st~d/<built>/
 └── exports/
 ```
 
-With cache minimization on, as it is by default, `<key>` names the dependency's cache root with a digest. The `resource.json` beside the slug holds the identity.
+With cache minimization on, as it is by default, `<key>` names the dependency's cache root with a digest. The `resource.json` beside the build profile holds the identity.
 
 The file under a dependency's build directory is the same file in the small: the formatter's lock holds the clock, as the formatter asked for it.
 

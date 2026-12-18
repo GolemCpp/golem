@@ -1,11 +1,11 @@
 """
-The name a build's own configuration goes by.
+What a build was configured for, and the readable name it goes by.
 
-A slug names every input that decides whether one artifact can substitute for
-another: the target it is for, the toolchain that made it, and the high-level
-choices Golem offers for configuring a project. Nothing specific to the project
-being built belongs here, which is what keeps `-std=`, sanitizers and custom
-flags out of it.
+A build profile names every input that decides whether one artifact can
+substitute for another: the target it is for, the toolchain that made it, and
+the high-level choices Golem offers for configuring a project. Nothing specific
+to the project being built belongs here, which is what keeps `-std=`, sanitizers
+and custom flags out of it.
 
 It is written to be read. Someone looking at a cache directory should recognise
 their own configuration in its name, and get back to it from what they typed.
@@ -42,7 +42,7 @@ FIELD_SPELLINGS = {
 # x86-64-v1..v4, and gcc 13.4.0 against 13.4.1 are all the same question.
 #
 # That question is a ranking over identities driven by a policy, and it does
-# not belong here: a slug says what a build *is*, and coarsening it to win
+# not belong here: a build profile says what a build *is*, and coarsening it to win
 # cache hits is how i386 and i686 came to share a name in the first place. So
 # the compiler version stays as precise as the toolchain reports it. E.g. C++
 # module reuse depends on the exact version. And nothing is reused until the
@@ -50,7 +50,7 @@ FIELD_SPELLINGS = {
 # answers its own ABI question rather than the compiler field answering by
 # proxy.
 @dataclass(frozen=True)
-class BuildSlug:
+class BuildProfile:
     """
     What a build was configured for, as one value.
 
@@ -86,13 +86,13 @@ class BuildSlug:
 
             if not value:
                 raise ValueError(
-                    "A build slug needs {} to name what it was built for; "
+                    "A build profile needs {} to name what it was built for; "
                     "leaving it out would name two different builds the "
                     "same.".format(field.name)
                 )
             if SEPARATOR in value:
                 raise ValueError(
-                    "'{}' cannot be a {}: '{}' separates a slug's fields, so "
+                    "'{}' cannot be a {}: '{}' separates a build profile's fields, so "
                     "the name could not be read back.".format(
                         value, field.name, SEPARATOR
                     )
@@ -107,33 +107,33 @@ class BuildSlug:
         )
 
     def to_dict(self) -> dict:
-        """Record every field a slug names, each under its own name."""
+        """Record every field a build profile names, each under its own name."""
         return {field.name: getattr(self, field.name) for field in fields(self)}
 
     @classmethod
-    def from_dict(cls, data: dict) -> "BuildSlug":
-        """Read a slug from the fields it names."""
+    def from_dict(cls, data: dict) -> "BuildProfile":
+        """Read a build profile from the fields it names."""
         return cls(**{field.name: data.get(field.name, "") for field in fields(cls)})
 
     def canonical(self) -> str:
         """
-        Render a slug's fields for a digest to be taken of them.
+        Render a build profile's fields for a digest to be taken of them.
         """
         return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
 
     @staticmethod
     def parse(name):
         """
-        Read a slug back into the configuration it names.
+        Read a build profile back from the name it goes by.
 
         Refuses a name this format did not write, which is how a directory left
         behind by an earlier one is recognised.
         """
-        names = [field.name for field in fields(BuildSlug)]
+        names = [field.name for field in fields(BuildProfile)]
         values = str(name).split(SEPARATOR)
         if len(values) != len(names):
             raise ValueError(
-                "'{}' is not a build slug: {} fields where there are "
+                "'{}' is not a build profile: {} fields where there are "
                 "{}.".format(name, len(values), len(names))
             )
 
@@ -145,10 +145,10 @@ class BuildSlug:
                 continue
             if value not in spellings:
                 raise ValueError(
-                    "'{}' is not a build slug: '{}' spells no {}.".format(
+                    "'{}' is not a build profile: '{}' spells no {}.".format(
                         name, value, field_name.replace("_", " ")
                     )
                 )
             settled[field_name] = spellings[value]
 
-        return BuildSlug(**settled)
+        return BuildProfile(**settled)

@@ -28,7 +28,7 @@ def test_normalizing_is_idempotent():
 
 def test_every_table_resolves_to_a_canonical_name():
     # An alias pointing at a name that is not in the vocabulary would be a typo
-    # nobody notices until a build slug looks wrong.
+    # nobody notices until a build profile looks wrong.
     for table in (target_platform.ARCH_ALIASES, target_platform.ARCH_FAMILY_DEFAULTS):
         for canonical in table.values():
             assert canonical in target_platform.CANONICAL_ARCHS
@@ -38,7 +38,7 @@ def test_every_table_resolves_to_a_canonical_name():
 
 
 def test_the_spellings_of_one_architecture_agree():
-    # These used to disagree: the raw option reached the build slug while a
+    # These used to disagree: the raw option reached the build profile while a
     # normalized copy reached everything else, so --arch=amd64 and
     # --arch=x86_64 built into two different directories.
     assert (
@@ -171,7 +171,7 @@ def test_the_host_reports_an_operating_system_that_is_usable():
 
 def test_an_operating_system_version_never_reaches_the_name(monkeypatch):
     # sys.platform is version-suffixed on the BSDs and Solaris. Left alone, the
-    # release would land in every build slug and an OS upgrade would invalidate
+    # release would land in every build profile and an OS upgrade would invalidate
     # the entire cache.
     monkeypatch.setattr(target_platform.sys, "platform", "freebsd14")
     assert target_platform.host_osystem() == "freebsd"
@@ -237,7 +237,7 @@ def test_armv5_lands_on_the_debian_port_that_matches_it():
 def test_a_target_must_be_told_both_halves():
     # No factory fills in the host for a missing half. Every such default was a
     # place a target could be named without anyone deciding it, and a target
-    # nobody decided still reaches a build slug and an advertisement.
+    # nobody decided still reaches a build profile and an advertisement.
     assert not hasattr(target_platform.TargetPlatform, "make")
     assert not hasattr(target_platform.TargetPlatform, "host")
 
@@ -254,7 +254,7 @@ def test_a_target_carries_its_own_capability():
 
 def test_a_target_is_canonical_however_it_was_built():
     # The invariant has to hold for the plain constructor too, not just the
-    # factories: a target holding 'x64' would put that spelling in a build slug
+    # factories: a target holding 'x64' would put that spelling in a build profile
     # and undo the whole point of normalizing.
     target = target_platform.TargetPlatform(osystem="OSX", arch="  AMD64 ")
     assert target.osystem == "macos"
@@ -316,7 +316,7 @@ def test_an_unrecognised_triple_still_yields_an_identity():
 
 def test_a_family_field_is_not_an_identity():
     # 'arm' names the whole 32-bit line. Passing it through would put a name
-    # that is not a target into a build slug, and would make an explicit
+    # that is not a target into a build profile, and would make an explicit
     # --arch=armv7-eabihf look like a disagreement with its own compiler.
     assert (
         target_platform.Triple.parse("arm-linux-gnuxyz").canonical_arch("armv7l") == ""
@@ -607,7 +607,7 @@ def test_macros_that_name_no_architecture_name_none(macros):
 
 def test_every_abi_a_compiler_can_report_has_a_canonical_name():
     # A name macro_arch can produce but the vocabulary does not carry would go
-    # into a build slug without ever being listed as a choice.
+    # into a build profile without ever being listed as a choice.
     for xlen in ("32", "64"):
         for macro in target_platform.RISCV_FLOAT_ABI_MACROS:
             named = target_platform.macro_arch({"__riscv_xlen": xlen, macro: "1"})

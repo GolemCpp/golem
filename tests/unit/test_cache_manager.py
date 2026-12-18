@@ -5,7 +5,7 @@ import pytest
 from golemcpp.golem import build_manifest
 from golemcpp.golem import cache_configuration
 from golemcpp.golem import safe_part
-from golemcpp.golem.build_slug import BuildSlug
+from golemcpp.golem.build_profile import BuildProfile
 from golemcpp.golem import cache_directory
 from golemcpp.golem import resource_manifest
 from golemcpp.golem import cache_manager
@@ -605,8 +605,8 @@ def test_a_resource_being_installed_is_unidentified_whatever_it_contains(tmp_pat
 # -- the two levels under a resource root -----------------------------------
 
 
-def make_slug(variant="debug"):
-    return BuildSlug(
+def make_build_profile(variant="debug"):
+    return BuildProfile(
         osystem="linux",
         arch="x86_64",
         compiler="gcc-15.2.0",
@@ -625,17 +625,17 @@ def make_minimizing_manager(*locations):
     )
 
 
-def test_a_slug_directory_is_named_after_the_slug_without_minimization(tmp_path):
+def test_a_build_profile_directory_uses_the_readable_name(tmp_path):
     manager = make_classic_manager(
         cache_directory.CacheDirectory(location=str(tmp_path))
     )
 
-    assert manager.make_slug_directory(
-        str(tmp_path / "r"), make_slug()
+    assert manager.make_build_profile_directory(
+        str(tmp_path / "r"), make_build_profile()
     ) == os.path.join(str(tmp_path / "r"), "linux~x86_64~gcc-15.2.0~sh~d~st~d")
 
 
-def test_a_minimized_slug_directory_is_named_after_its_fields(tmp_path):
+def test_a_minimized_build_profile_directory_is_named_after_its_fields(tmp_path):
     # The digest covers the fields, not the name. The name abbreviates `shared`
     # to `sh`, so a digest of the name would rename every build the day an
     # abbreviation changed.
@@ -643,23 +643,29 @@ def test_a_minimized_slug_directory_is_named_after_its_fields(tmp_path):
         cache_directory.CacheDirectory(location=str(tmp_path))
     )
 
-    named = manager.make_slug_directory(str(tmp_path / "r"), make_slug())
+    named = manager.make_build_profile_directory(
+        str(tmp_path / "r"), make_build_profile()
+    )
 
-    assert os.path.basename(named) == safe_part.digest(make_slug().canonical(), 8)
+    assert os.path.basename(named) == safe_part.digest(
+        make_build_profile().canonical(), 8
+    )
     assert len(os.path.basename(named)) == 8
 
 
-def test_two_slugs_differing_in_one_field_are_two_directories(tmp_path):
+def test_two_build_profiles_differing_in_one_field_are_two_directories(tmp_path):
     manager = make_minimizing_manager(
         cache_directory.CacheDirectory(location=str(tmp_path))
     )
 
-    assert manager.make_slug_directory(
-        str(tmp_path / "r"), make_slug(variant="debug")
-    ) != manager.make_slug_directory(str(tmp_path / "r"), make_slug(variant="release"))
+    assert manager.make_build_profile_directory(
+        str(tmp_path / "r"), make_build_profile(variant="debug")
+    ) != manager.make_build_profile_directory(
+        str(tmp_path / "r"), make_build_profile(variant="release")
+    )
 
 
-def test_an_existing_readable_slug_directory_keeps_its_name(tmp_path):
+def test_an_existing_readable_build_profile_directory_keeps_its_name(tmp_path):
     # The same rule `_get_resource_location` follows one level up, so a cache
     # populated before minimization stays usable.
     manager = make_minimizing_manager(
@@ -668,14 +674,14 @@ def test_an_existing_readable_slug_directory_keeps_its_name(tmp_path):
     readable = tmp_path / "r" / "linux~x86_64~gcc-15.2.0~sh~d~st~d"
     readable.mkdir(parents=True)
 
-    assert manager.make_slug_directory(str(tmp_path / "r"), make_slug()) == str(
-        readable
-    )
+    assert manager.make_build_profile_directory(
+        str(tmp_path / "r"), make_build_profile()
+    ) == str(readable)
 
 
-def seed_build(slug_root, built, entry_id="7f03b2d1", last_used=None):
+def seed_build(build_profile_root, built, entry_id="7f03b2d1", last_used=None):
     """Make a build directory with its manifest, as a build leaves it."""
-    build_root = os.path.join(slug_root, built)
+    build_root = os.path.join(build_profile_root, built)
     os.makedirs(build_root, exist_ok=True)
     manifest = build_manifest.BuildManifest(id=entry_id, built=built)
     if last_used is not None:
@@ -684,20 +690,27 @@ def seed_build(slug_root, built, entry_id="7f03b2d1", last_used=None):
     return build_root
 
 
-def test_a_scan_reads_the_slugs_and_the_builds_under_a_root(tmp_path):
+def test_a_scan_reads_the_build_profiles_and_the_builds_under_a_root(tmp_path):
     manager, cached = make_installed_tool(tmp_path)
-    slug_root = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d")
-    build_manifest.SlugManifest.create(make_slug()).write_to_root(slug_root)
-    seed_build(slug_root, "c02d5f88")
-    seed_build(slug_root, "9e71b04a")
+    build_profile_root = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d")
+    build_manifest.BuildProfileManifest.create(make_build_profile()).write_to_root(
+        build_profile_root
+    )
+    seed_build(build_profile_root, "c02d5f88")
+    seed_build(build_profile_root, "9e71b04a")
 
-    slugs = manager.scan_slugs(cached)
+    build_profiles = manager.scan_build_profiles(cached)
 
-    assert [slug.path for slug in slugs] == [slug_root]
-    assert slugs[0].is_identified
-    assert BuildSlug.from_dict(slugs[0].slug) == make_slug()
-    assert [build.name for build in slugs[0].builds] == ["9e71b04a", "c02d5f88"]
-    assert all(build.is_identified for build in slugs[0].builds)
+    assert [build_profile.path for build_profile in build_profiles] == [
+        build_profile_root
+    ]
+    assert build_profiles[0].is_identified
+    assert BuildProfile.from_dict(build_profiles[0].fields) == make_build_profile()
+    assert [build.name for build in build_profiles[0].builds] == [
+        "9e71b04a",
+        "c02d5f88",
+    ]
+    assert all(build.is_identified for build in build_profiles[0].builds)
 
 
 def test_a_scan_skips_the_fetched_source(tmp_path):
@@ -705,18 +718,18 @@ def test_a_scan_skips_the_fetched_source(tmp_path):
     manager, cached = make_installed_tool(tmp_path)
     os.makedirs(cache_configuration.source_path(cached.path), exist_ok=True)
 
-    assert manager.scan_slugs(cached) == []
+    assert manager.scan_build_profiles(cached) == []
 
 
 def test_a_level_without_a_manifest_is_unidentified(tmp_path):
     manager, cached = make_installed_tool(tmp_path)
-    slug_root = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d")
-    os.makedirs(os.path.join(slug_root, "c02d5f88"), exist_ok=True)
+    build_profile_root = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d")
+    os.makedirs(os.path.join(build_profile_root, "c02d5f88"), exist_ok=True)
 
-    slug = manager.scan_slugs(cached)[0]
+    build_profile = manager.scan_build_profiles(cached)[0]
 
-    assert not slug.is_identified
-    assert [build.is_identified for build in slug.builds] == [False]
+    assert not build_profile.is_identified
+    assert [build.is_identified for build in build_profile.builds] == [False]
 
 
 def test_a_level_still_being_written_is_unidentified_whatever_it_contains(tmp_path):
@@ -724,41 +737,43 @@ def test_a_level_still_being_written_is_unidentified_whatever_it_contains(tmp_pa
     # what is there, so the name settles it.
     manager, cached = make_installed_tool(tmp_path)
     staging = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d.tmp")
-    build_manifest.SlugManifest.create(make_slug()).write_to_root(staging)
+    build_manifest.BuildProfileManifest.create(make_build_profile()).write_to_root(
+        staging
+    )
     seed_build(staging, "c02d5f88.tmp")
 
-    slug = manager.scan_slugs(cached)[0]
+    build_profile = manager.scan_build_profiles(cached)[0]
 
-    assert not slug.is_identified
-    assert [build.is_identified for build in slug.builds] == [False]
+    assert not build_profile.is_identified
+    assert [build.is_identified for build in build_profile.builds] == [False]
 
 
 def test_a_level_in_a_read_only_cache_is_not_removed(tmp_path):
     manager, cached = make_installed_tool(tmp_path)
-    slug_root = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d")
-    seed_build(slug_root, "c02d5f88")
-    slug = cache_manager.CachedSlug(
-        path=slug_root, cache_root=cached.cache_root, is_read_only=True
+    build_profile_root = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d")
+    seed_build(build_profile_root, "c02d5f88")
+    build_profile = cache_manager.CachedBuildProfile(
+        path=build_profile_root, cache_root=cached.cache_root, is_read_only=True
     )
 
-    removed, skipped = cache_manager.CacheManager.remove_levels([slug])
+    removed, skipped = cache_manager.CacheManager.remove_levels([build_profile])
 
-    assert (removed, skipped) == ([], [slug])
-    assert os.path.isdir(slug_root)
+    assert (removed, skipped) == ([], [build_profile])
+    assert os.path.isdir(build_profile_root)
 
 
-def test_removing_a_slug_leaves_the_resource_over_it(tmp_path):
+def test_removing_a_build_profile_leaves_the_resource_over_it(tmp_path):
     manager, cached = make_installed_tool(tmp_path)
-    slug_root = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d")
-    seed_build(slug_root, "c02d5f88")
-    slug = cache_manager.CachedSlug(
-        path=slug_root, cache_root=cached.cache_root, is_read_only=False
+    build_profile_root = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d")
+    seed_build(build_profile_root, "c02d5f88")
+    build_profile = cache_manager.CachedBuildProfile(
+        path=build_profile_root, cache_root=cached.cache_root, is_read_only=False
     )
 
-    removed, _ = cache_manager.CacheManager.remove_levels([slug])
+    removed, _ = cache_manager.CacheManager.remove_levels([build_profile])
 
-    assert removed == [slug]
-    assert not os.path.exists(slug_root)
+    assert removed == [build_profile]
+    assert not os.path.exists(build_profile_root)
     # The resource itself is untouched, because a dead build is not a dead
     # source.
     assert os.path.isdir(cached.path)

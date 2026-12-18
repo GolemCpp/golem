@@ -6,7 +6,7 @@ normalized. It is designed so that, two asks that differ, or resolve to somethin
 different, produce different digests.
 
 This digest carries everything for its purpose. Nothing is left out for being said
-elsewhere. The information carried by cache key and the build slug is in it.
+elsewhere. The information carried by cache key and the build profile is in it.
 
 `not_in_built` is a field a record defines so that `built` skips certain fields
 unneeded to its purpose.

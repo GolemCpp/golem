@@ -40,7 +40,7 @@ def parse_compiler(value):
 
 @dataclass(frozen=True)
 class ResolvedToolchain:
-    # As `compiler()` renders it: <name>-<version>, the slug's compiler field.
+    # As `compiler()` renders it: <name>-<version>, the build profile's compiler field.
     compiler: str
     # Canonical, the way `restore_options_env` normalizes one read back from
     # `c4che/`, so nothing downstream parses it again.
@@ -96,7 +96,7 @@ class ResolvedToolchain:
         The `ConfigSet` a resolve reads the compiler from.
 
         `CXX_NAME` and `CC_VERSION` are all what the condition evaluations and the
-        build slug read.
+        build profile read.
         """
         name, version = parse_compiler(self.compiler)
         env = ConfigSet()

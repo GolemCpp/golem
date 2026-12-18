@@ -55,7 +55,7 @@ class CachedBuild:
 
 
 @dataclass
-class CachedSlug:
+class CachedBuildProfile:
     """A configuration's directory in the cache, with the builds under it."""
 
     path: str
@@ -63,7 +63,7 @@ class CachedSlug:
     is_read_only: bool
     size_bytes: int = 0
     builds: list = field(default_factory=list)
-    manifest: object = None  # build_manifest.SlugManifest | None
+    manifest: object = None  # build_manifest.BuildProfileManifest | None
 
     @property
     def name(self) -> str:
@@ -80,9 +80,9 @@ class CachedSlug:
         return self.manifest.last_used_at if self.manifest else ""
 
     @property
-    def slug(self) -> dict:
+    def fields(self) -> dict:
         """The fields this directory was configured for, empty without a manifest."""
-        return self.manifest.slug if self.manifest else {}
+        return self.manifest.build_profile if self.manifest else {}
 
 
 @dataclass
@@ -275,15 +275,15 @@ class CacheManager:
             self.make_minimized_resource_name(resource, self.minimization_length),
         )
 
-    def make_slug_directory(self, resource_root, slug) -> str:
+    def make_build_profile_directory(self, resource_root, build_profile) -> str:
         """
-        Make the path of the slug directory, which holds its builds.
+        Make the path of the build profile directory, which holds its builds.
 
-        The directory is named after the slug, or after a digest of the slug's fields
-        once path minization is enabled. But a readable directory that already exists
-        keeps its name.
+        The directory is named after the build profile, or after a digest of its
+        fields once path minization is enabled. But a readable directory that
+        already exists keeps its name.
         """
-        readable = os.path.join(resource_root, str(slug))
+        readable = os.path.join(resource_root, str(build_profile))
 
         if not self.minimization_enabled:
             return readable
@@ -293,7 +293,7 @@ class CacheManager:
 
         return os.path.join(
             resource_root,
-            safe_part.digest(slug.canonical(), self.minimization_length),
+            safe_part.digest(build_profile.canonical(), self.minimization_length),
         )
 
     def resolve_cached_resource(
@@ -594,43 +594,45 @@ class CacheManager:
 
         return resources
 
-    def scan_slugs(self, cached_resource, compute_size=True):
-        """Walk every slug and its builds under the cached resource."""
-        slugs = []
+    def scan_build_profiles(self, cached_resource, compute_size=True):
+        """Walk every build profile and its builds under the cached resource."""
+        build_profiles = []
         if not os.path.isdir(cached_resource.path):
-            return slugs
+            return build_profiles
 
         for name in sorted(os.listdir(cached_resource.path)):
             if name == cache_configuration.SOURCE_DIRNAME:
                 continue
 
-            slug_path = os.path.join(cached_resource.path, name)
-            if not os.path.isdir(slug_path):
+            build_profile_path = os.path.join(cached_resource.path, name)
+            if not os.path.isdir(build_profile_path):
                 continue
 
-            slugs.append(
-                CachedSlug(
-                    path=slug_path,
+            build_profiles.append(
+                CachedBuildProfile(
+                    path=build_profile_path,
                     cache_root=cached_resource.cache_root,
                     is_read_only=cached_resource.is_read_only,
                     size_bytes=(
-                        helpers.get_tree_size(slug_path) if compute_size else 0
+                        helpers.get_tree_size(build_profile_path) if compute_size else 0
                     ),
-                    manifest=build_manifest.SlugManifest.read_from_root(slug_path),
+                    manifest=build_manifest.BuildProfileManifest.read_from_root(
+                        build_profile_path
+                    ),
                     builds=self.scan_builds(
-                        cached_resource, slug_path, compute_size=compute_size
+                        cached_resource, build_profile_path, compute_size=compute_size
                     ),
                 )
             )
 
-        return slugs
+        return build_profiles
 
-    def scan_builds(self, cached_resource, slug_path, compute_size=True):
-        """Walk the build directories under one slug."""
+    def scan_builds(self, cached_resource, build_profile_path, compute_size=True):
+        """Walk the build directories under one build profile."""
         builds = []
 
-        for name in sorted(os.listdir(slug_path)):
-            build_path = os.path.join(slug_path, name)
+        for name in sorted(os.listdir(build_profile_path)):
+            build_path = os.path.join(build_profile_path, name)
             if not os.path.isdir(build_path):
                 continue
 
@@ -650,7 +652,7 @@ class CacheManager:
 
     @staticmethod
     def remove_levels(levels):
-        """Delete the given slug or build directories (see remove_cached)."""
+        """Delete the given build profile or build directories (see remove_cached)."""
         return CacheManager.remove_cached(levels)
 
     @staticmethod

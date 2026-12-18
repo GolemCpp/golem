@@ -1,17 +1,17 @@
 """
-The manifests of a slug directory and of a build directory.
+The manifests of a build profile directory and of a build directory.
 
 Golem reads a level in a cache by opening one well-known file at its root, it
 describes what the directory's name covers.
 
-A slug directory may be named after the fields it covers, or a digest of them
-once path minimization is enabled.
+A build profile directory may be named after the fields it covers, or a digest
+of them once path minimization is enabled.
 
 A build's name is always a digest of its lock entry.
 
-Each three levels (resource, slug, build) carries its own `last_used_at` in their
-manifest. The resource's one can't be older than the slug's one, which can't be older
-than the build's one.
+Each three levels (resource, build profile, build) carries its own
+`last_used_at` in their manifest. The resource's one can't be older than the
+build profile's one, which can't be older than the build's one.
 """
 
 import json
@@ -132,24 +132,26 @@ class LevelManifest:
 
 
 @dataclass
-class SlugManifest(LevelManifest):
+class BuildProfileManifest(LevelManifest):
     """What the builds under one directory were configured for."""
 
-    slug: dict = field(default_factory=dict)
+    build_profile: dict = field(default_factory=dict)
 
-    KIND = "slug"
+    KIND = "build_profile"
 
     @classmethod
-    def create(cls, slug) -> "SlugManifest":
+    def create(cls, build_profile) -> "BuildProfileManifest":
         now = utc_now()
-        return cls(slug=slug.to_dict(), created_at=now, last_used_at=now)
+        return cls(
+            build_profile=build_profile.to_dict(), created_at=now, last_used_at=now
+        )
 
     def make_own_fields(self) -> dict:
-        return {"slug": self.slug}
+        return {"build_profile": self.build_profile}
 
     @classmethod
     def read_own_fields(cls, data: dict) -> dict:
-        return {"slug": dict(data.get("slug", {}))}
+        return {"build_profile": dict(data.get("build_profile", {}))}
 
 
 @dataclass

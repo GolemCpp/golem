@@ -11,7 +11,7 @@ from datetime import timezone
 
 from golemcpp.golem.cache_configuration import get_cache_configuration
 from golemcpp.golem.settings import get_settings
-from golemcpp.golem import build_slug
+from golemcpp.golem.build_profile import BuildProfile
 from golemcpp.golem import cache_manager
 from golemcpp.golem import helpers
 from golemcpp.golem import resource_manager
@@ -201,10 +201,10 @@ def measure_column_widths(rows) -> list:
     return [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
 
 
-def make_slug_label(slug) -> str:
-    """Make the slug directory name."""
+def make_build_profile_label(cached_build_profile) -> str:
+    """Make the build profile directory name."""
     try:
-        return str(build_slug.BuildSlug.from_dict(slug.slug))
+        return str(BuildProfile.from_dict(cached_build_profile.fields))
     except (TypeError, ValueError):
         return NOTHING
 
@@ -468,13 +468,15 @@ class CacheCommandHandler:
 
         Read from the manifests rather than from the names.
         """
-        for slug in self.make_manager().scan_slugs(resource):
+        for build_profile in self.make_manager().scan_build_profiles(resource):
             print(
                 "      built for  {}".format(
-                    make_slug_label(slug) if slug.is_identified else NOTHING
+                    make_build_profile_label(build_profile)
+                    if build_profile.is_identified
+                    else NOTHING
                 )
             )
-            for build in slug.builds:
+            for build in build_profile.builds:
                 print(
                     "        {}  {}  ({})".format(
                         build.name,
@@ -579,7 +581,7 @@ class CacheCommandHandler:
         )
 
     def _delete_levels_with_confirmation(self, levels, prompt) -> int:
-        """Delete slug or build directories, which carry no kind and no key."""
+        """Delete build profile or build directories, which carry no kind and no key."""
         return self._delete_selected(
             levels,
             prompt,
@@ -686,7 +688,7 @@ class CacheCommandHandler:
         Find the stale builds of a live resource.
 
         A resource that is not stale can hold stale builds. But, if every builds of
-        a slug are stale, then the slug goes with them.
+        a build profile are stale, then the build profile goes with them.
         """
         cutoff = self._make_older_than_cutoff()
         if cutoff is None:
@@ -700,15 +702,19 @@ class CacheCommandHandler:
             if resource.path in taken_whole or not resource.is_identified:
                 continue
 
-            for slug in manager.scan_slugs(resource):
-                if not slug.is_identified:
+            for build_profile in manager.scan_build_profiles(resource):
+                if not build_profile.is_identified:
                     # Reported by `unidentified`, which is where a directory
                     # saying nothing about itself is answered.
                     continue
 
-                dead = [build for build in slug.builds if is_older_than(build, cutoff)]
-                if slug.builds and len(dead) == len(slug.builds):
-                    stale.append(slug)
+                dead = [
+                    build
+                    for build in build_profile.builds
+                    if is_older_than(build, cutoff)
+                ]
+                if build_profile.builds and len(dead) == len(build_profile.builds):
+                    stale.append(build_profile)
                     continue
 
                 stale.extend(dead)
@@ -774,7 +780,7 @@ class CacheCommandHandler:
         return removed
 
     def _find_unidentified_levels(self, resources):
-        """Find every unidentified slug and build directory."""
+        """Find every unidentified build profile and build directory."""
         manager = self.make_manager()
         found = []
 
@@ -784,10 +790,12 @@ class CacheCommandHandler:
                 # the resource itself is already reported.
                 continue
 
-            for slug in manager.scan_slugs(resource):
-                found.extend(build for build in slug.builds if not build.is_identified)
-                if not slug.is_identified:
-                    found.append(slug)
+            for build_profile in manager.scan_build_profiles(resource):
+                found.extend(
+                    build for build in build_profile.builds if not build.is_identified
+                )
+                if not build_profile.is_identified:
+                    found.append(build_profile)
 
         return found
 
