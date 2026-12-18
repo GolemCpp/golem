@@ -59,11 +59,27 @@ def main() -> int:
             project_dir=project_dir, args=command_args
         )
 
-    # For other commands, we only keep the arguments that are relevant for waf, which are the ones after the command
-    sys.argv = [sys.argv[0], command] + command_args
-
     golem_out = build_dir
     build_dir = os.path.join(golem_out, "golem")
+
+    # Not all the commands run with the same build directory when building a project.
+    #
+    # For example, when building a dependency the resolve command runs with a build
+    # directory within the root project's build directory. Other commands get a build
+    # directory inside the cache.
+    #
+    # Without --top, the resolve command searches for waf's lock file by climbing the
+    # parent directories and finds the root's lock file. This makes the resolve
+    # command use the root project's directories instead of its own, and writes its
+    # results in the wrong location.
+    #
+    # On the other hand, using --top guarantees that any command can customize the build
+    # directory, keeping waf running where it should, so it never climbs for a lock file.
+    top_dir_args = ["--top=" + build_dir]
+
+    # For other commands, we only keep the arguments that are relevant for waf, which are
+    # the ones after the command.
+    sys.argv = [sys.argv[0], command] + top_dir_args + command_args
 
     filein = open(os.path.join(golemcpp_data_path, "wscript"), encoding="utf-8")
     src = Template(filein.read())

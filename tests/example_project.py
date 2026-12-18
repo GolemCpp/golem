@@ -20,6 +20,9 @@ EXAMPLES_DIR = REPO_ROOT / "examples"
 # The cookbook some examples name in their own `.golem/config.json`.
 COOKBOOK_DIR = EXAMPLES_DIR / "cookbook"
 
+# The projects some examples declare as a dependency by path.
+SOURCES_DIR = EXAMPLES_DIR / "sources"
+
 # What a copy may leave behind: build output, and the cache directories the
 # `cache` example writes.
 NOT_COPIED = ("build", "__pycache__", "cache-*")
@@ -62,6 +65,7 @@ def copy_example_project(example_name: str, destination_root: Path) -> Path:
 
     shutil.copytree(source, destination, ignore=shutil.ignore_patterns(*NOT_COPIED))
     copy_cookbook(destination_root)
+    copy_sources(destination_root)
 
     return destination
 
@@ -78,6 +82,24 @@ def copy_cookbook(destination_root: Path) -> Path:
     if not destination.exists():
         shutil.copytree(
             COOKBOOK_DIR, destination, ignore=shutil.ignore_patterns("__pycache__")
+        )
+
+    return destination
+
+
+def copy_sources(destination_root: Path) -> Path:
+    """
+    Copy the example sources beside wherever the examples are copied, so the
+    relative path an example declares them by points at the copy.
+
+    Copied for every example rather than the ones declaring them, like the
+    cookbook, so this does not have to know which ones do.
+    """
+    destination = destination_root / SOURCES_DIR.name
+
+    if not destination.exists():
+        shutil.copytree(
+            SOURCES_DIR, destination, ignore=shutil.ignore_patterns(*NOT_COPIED)
         )
 
     return destination
@@ -144,11 +166,48 @@ def run_binary(binary: Path, project_dir: Path) -> subprocess.CompletedProcess[s
     )
 
 
-def read_dependencies_json(project_dir: Path) -> list[dict[str, object]]:
-    """What the resolve recorded, from the build directory golem writes it in."""
-    path = project_dir / "build" / "golem" / "obj" / "dependencies.json"
+def read_locks(project_dir: Path) -> list[dict[str, object]]:
+    """Read every lock the file at the project root holds, one per context."""
+    path = project_dir / "golemfile.lock"
     with path.open(encoding="utf-8") as handle:
-        return json.load(handle)
+        return json.load(handle)["locks"]
+
+
+def read_lock_entries(project_dir: Path) -> list[dict[str, object]]:
+    """
+    What a resolve recorded: the entries of the lock it wrote.
+
+    One resolve, therefore one lock, whatever contexts a committed file
+    accumulates.
+    """
+    locks = read_locks(project_dir)
+    assert len(locks) == 1, "one resolve writes one lock"
+    return locks[0]["entries"]
+
+
+def read_dependency_lock(cache_dir: Path, built: str) -> dict[str, object]:
+    """
+    Read the lock a dependency was built against, out of its build directory in
+    the cache.
+
+    Two builds asked exactly the same thing carry one `built` name under two
+    keys, therefore a caller passes a name no other build directory holds.
+    """
+    pattern = f"*/*/{built}/golem/asked/golemfile.lock"
+    paths = sorted(cache_dir.glob(pattern))
+    assert len(paths) == 1, "one build directory is named {}: {}".format(built, paths)
+
+    with paths[0].open(encoding="utf-8") as handle:
+        return json.load(handle)["locks"][0]
+
+
+def find_lock_entry(project_dir: Path, source: str) -> dict[str, object]:
+    """The entry asking for `source`, whatever label the golemfile gave it."""
+    return next(
+        entry
+        for entry in read_lock_entries(project_dir)
+        if source in entry["request"]["location"]
+    )
 
 
 def assert_package_artifact_exists(project_dir: Path) -> None:

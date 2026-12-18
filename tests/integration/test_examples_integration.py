@@ -16,7 +16,9 @@ from example_project import copy_example_project
 from example_project import get_examples_tmp_dir
 from example_project import prepare_example_project
 from example_project import program_path
-from example_project import read_dependencies_json
+from example_project import find_lock_entry
+from example_project import read_dependency_lock
+from example_project import read_locks
 from example_project import run_binary
 from example_project import run_golem
 from example_project import REQUESTED_ARCH
@@ -285,6 +287,74 @@ def test_advanced_example_resolves_dependencies_builds_and_runs(example_tmp_path
     ]
 
 
+def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
+    example_tmp_path,
+):
+    """Every claim the example's README makes about its lock, and its output."""
+    require_cxx_compiler()
+
+    project_dir = copy_example_project("lock", example_tmp_path)
+    cache_dir = example_tmp_path / "cache"
+
+    run_golem(project_dir, cache_dir, "configure", "--variant=debug")
+    run_golem(project_dir, cache_dir, "resolve")
+    run_golem(project_dir, cache_dir, "dependencies")
+    run_golem(project_dir, cache_dir, "build")
+
+    locks = read_locks(project_dir)
+    assert len(locks) == 1
+    lock = locks[0]
+    # Nothing in the tree tests a field, so the lock matches every context.
+    assert lock["resolved_for"] == {}
+
+    entries = {entry["id"]: entry for entry in lock["entries"]}
+    asked = {entry["request"]["location"]: entry["id"] for entry in lock["entries"]}
+    assert set(asked) == {
+        "directory+../sources/logger",
+        "directory+../sources/metrics",
+        "directory+../formatter",
+        "directory+../clock",
+    }
+
+    # Two declared, four resolved: the formatter and the clock come up through
+    # what the logger and the metrics export.
+    assert set(lock["dependencies"]) == {
+        asked["directory+../sources/logger"],
+        asked["directory+../sources/metrics"],
+    }
+
+    # The diamond: one entry asked the same way by two consumers, therefore two
+    # arrows onto it and one build of it.
+    formatter = asked["directory+../formatter"]
+    for consumer in ("directory+../sources/logger", "directory+../sources/metrics"):
+        assert entries[asked[consumer]]["dependencies"] == [formatter]
+    assert entries[formatter]["dependencies"] == [asked["directory+../clock"]]
+    assert entries[asked["directory+../clock"]]["dependencies"] == []
+
+    # A directory is asked as the project file spells it, and resolves to an
+    # identity composed from where it is.
+    assert entries[formatter]["resolved"]["identity"].startswith("@formatter@")
+    assert entries[formatter]["request"]["link"] == "static"
+
+    # What the formatter was built against, as a lock of its own under its
+    # build directory: the clock, as the formatter asked for it.
+    formatter_asked = read_dependency_lock(cache_dir, entries[formatter]["built"])
+    assert formatter_asked["dependencies"] == [asked["directory+../clock"]]
+
+    binary = program_path(project_dir, "hello-lock-debug")
+    assert binary.exists()
+
+    result = run_binary(binary, project_dir)
+
+    assert result.returncode == 0, result.stderr
+    # The clock counts the lines it stamps and the count lives in the clock, so
+    # two lines counted in order is one build of it serving both consumers.
+    assert result.stdout.splitlines() == [
+        "[1] hello from the logger",
+        "[2] 42 requests",
+    ]
+
+
 def test_modules_example_resolves_dependencies_builds_and_runs_named_modules(
     example_tmp_path,
 ):
@@ -389,15 +459,14 @@ def test_a_dependency_is_named_by_the_recipe_saying_where_it_is(example_tmp_path
 
     assert "@json -> https://github.com/nlohmann/json.git" in resolved.stdout
 
-    dependencies = read_dependencies_json(project_dir)
-    json_dependency = next(dep for dep in dependencies if dep["name"] == "json")
+    json_dependency = find_lock_entry(project_dir, "@json")
 
-    # What was asked for, kept as written, and what the lookup made of it. The
-    # identity is composed from the locator, so the URL keys here too.
-    assert json_dependency["location"] == "@json"
-    assert json_dependency["resolved"]["locator"] == (
-        "https://github.com/nlohmann/json.git"
-    )
+    # What was asked for, kept as written, and what the lookup made of it: the
+    # identity the lookup's locator composes, and the recipe that served it.
+    assert json_dependency["request"]["location"] == "@json#^3.0.0"
+    assert json_dependency["resolved"]["identity"] == "@json@nlohmann@github.com"
+    # The rung that served it: the cookbook files the recipe at `@json`.
+    assert json_dependency["resolved"]["recipe"][0]["name"] == "@json"
     assert json_dependency["resolved"]["identity"] == "@json@nlohmann@github.com"
 
     binary = program_path(project_dir, "hello-dependencies-debug")
@@ -434,12 +503,12 @@ def test_a_dependency_is_labelled_by_the_consumer_and_built_by_its_import(
     run_golem(project_dir, cache_dir, "dependencies")
     run_golem(project_dir, cache_dir, "build")
 
-    # The label is what the record is keyed by, and the import is what was
-    # declared beside it.
-    dependencies = read_dependencies_json(project_dir)
-    blob = next(dep for dep in dependencies if dep["name"] == "blob")
+    # The lock keys on what was asked, not on the label the golemfile gave it,
+    # and the import is not part of the ask: one entry for the source, however
+    # it is called and whatever is imported from it.
+    json_dependency = find_lock_entry(project_dir, "nlohmann/json.git")
 
-    assert blob["imports"] == ["json"]
+    assert json_dependency["resolved"]["identity"] == "@json@nlohmann@github.com"
 
     binary = program_path(project_dir, "hello-dependencies-debug")
     result = run_binary(binary, project_dir)
@@ -466,8 +535,10 @@ def test_dependencies_example_honors_overrides_configuration(example_tmp_path):
     run_golem(project_dir, cache_dir, "dependencies")
     run_golem(project_dir, cache_dir, "build")
 
-    dependencies = read_dependencies_json(project_dir)
-    json_dependency = next(dep for dep in dependencies if dep["name"] == "json")
+    json_dependency = find_lock_entry(project_dir, "nlohmann/json.git")
+    # The request is recorded as it was effective, after the override rewrote
+    # it, and its answer beside it.
+    assert json_dependency["request"]["location"].endswith("#3.10.0")
     assert json_dependency["resolved"]["version"]["reference"] == "v3.10.0"
 
     binary = program_path(project_dir, "hello-dependencies-debug")

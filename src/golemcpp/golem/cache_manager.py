@@ -1,8 +1,10 @@
 import os
 import re
-from dataclasses import dataclass, replace
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 
 from golemcpp.golem.cache_resolution_policy import CacheResolutionPolicy
+from golemcpp.golem import build_manifest
 from golemcpp.golem import cache_configuration
 from golemcpp.golem import cache_lock
 from golemcpp.golem import resource_manifest
@@ -16,6 +18,71 @@ from golemcpp.golem.source import Source
 # subdirectory to infer from (e.g. a legacy flat entry stored at the cache root
 # before the per-kind subdirectory layout existed).
 UNKNOWN_KIND = "unknown"
+
+# Suffix of a directory still being written.
+# A directory that still carries the suffix is unfinished.
+STAGING_SUFFIX = ".tmp"
+
+
+def is_staging_directory(name: str) -> bool:
+    """Whether the directory is still under work."""
+    return name.endswith(STAGING_SUFFIX)
+
+
+@dataclass
+class CachedBuild:
+    """A build directory in the cache, identified by its own manifest."""
+
+    path: str
+    cache_root: str
+    is_read_only: bool
+    size_bytes: int = 0
+    manifest: object = None  # build_manifest.BuildManifest | None
+
+    @property
+    def name(self) -> str:
+        return os.path.basename(self.path)
+
+    @property
+    def is_identified(self) -> bool:
+        if is_staging_directory(self.name):
+            return False
+        return self.manifest is not None
+
+    @property
+    def last_used_at(self) -> str:
+        return self.manifest.last_used_at if self.manifest else ""
+
+
+@dataclass
+class CachedBuildProfile:
+    """A configuration's directory in the cache, with the builds under it."""
+
+    path: str
+    cache_root: str
+    is_read_only: bool
+    size_bytes: int = 0
+    builds: list = field(default_factory=list)
+    manifest: object = None  # build_manifest.BuildProfileManifest | None
+
+    @property
+    def name(self) -> str:
+        return os.path.basename(self.path)
+
+    @property
+    def is_identified(self) -> bool:
+        if is_staging_directory(self.name):
+            return False
+        return self.manifest is not None
+
+    @property
+    def last_used_at(self) -> str:
+        return self.manifest.last_used_at if self.manifest else ""
+
+    @property
+    def fields(self) -> dict:
+        """The fields this directory was configured for, empty without a manifest."""
+        return self.manifest.build_profile if self.manifest else {}
 
 
 @dataclass
@@ -55,6 +122,10 @@ class CachedResource:
 
     @property
     def is_identified(self) -> bool:
+        if is_staging_directory(os.path.basename(self.path)):
+            # A staging directory is the leftover of an unfinished operation,
+            # therefore, it cannot be trusted.
+            return False
         return self.manifest is not None
 
     @property
@@ -132,7 +203,8 @@ class CacheManager:
 
     def resolve_cache_directory(self, resource):
         """
-        Resolves the CacheDirectory corresponding to the resource and all the cache settings.
+        Resolve the CacheDirectory corresponding to the resource and all the cache
+        settings.
         """
         identifier = str(resource.locator)
         exists_in_cache = lambda cache_directory: self.make_cached_resource(
@@ -201,6 +273,27 @@ class CacheManager:
         return os.path.join(
             cache_directory.location,
             self.make_minimized_resource_name(resource, self.minimization_length),
+        )
+
+    def make_build_profile_directory(self, resource_root, build_profile) -> str:
+        """
+        Make the path of the build profile directory, which holds its builds.
+
+        The directory is named after the build profile, or after a digest of its
+        fields once path minization is enabled. But a readable directory that
+        already exists keeps its name.
+        """
+        readable = os.path.join(resource_root, str(build_profile))
+
+        if not self.minimization_enabled:
+            return readable
+
+        if os.path.isdir(readable):
+            return readable
+
+        return os.path.join(
+            resource_root,
+            safe_part.digest(build_profile.canonical(), self.minimization_length),
         )
 
     def resolve_cached_resource(
@@ -334,7 +427,7 @@ class CacheManager:
 
     # -- per-resource mutations -------------------------------------------
 
-    def guard_install(self, cached_resource, populate) -> str:
+    def guard_install(self, cached_resource, populate, is_content_ready=None) -> str:
         """
         Build a resource into a sibling `.tmp` staging directory, drop its
         manifest, then atomically swap it into place.
@@ -342,7 +435,11 @@ class CacheManager:
         `populate(staging_root)` fills the staging directory with the resource's
         contents and hands back what it recorded, which the manifest keeps.
 
-        Held against another golem throughout: the staging directory is named
+        `is_content_ready()` is called once the root is locked, because the golem
+        that held the lock before may have installed this very source. In that case,
+        no need to fetch again.
+
+        Locked against another golem throughout: the staging directory is named
         after the root, so two of these are not two installs side by side but two
         writers in one directory.
         """
@@ -353,7 +450,10 @@ class CacheManager:
         # will live, so its manifest is staged and swapped along with the rest.
         staging = replace(cached_resource, path=cached_resource.staging_path)
 
-        with cache_lock.held(cached_resource.lock_path):
+        with cache_lock.locked_once_free(cached_resource.lock_path):
+            if is_content_ready is not None and is_content_ready():
+                return resource_root
+
             helpers.remove_tree(staging.path)
             os.makedirs(staging.path, exist_ok=True)
             try:
@@ -366,24 +466,37 @@ class CacheManager:
 
         return resource_root
 
+    @contextmanager
+    def lock_resource(self, cached_resource):
+        """
+        Lock a resource root for as long as a sub-invocation uses it.
+
+        The wait has no deadline, because a heavy operations (e.g. compilation) may
+        take longer than the timeout, and the kernel drops the lock of a golem that
+        dies.
+
+        Nothing writes to a read-only location, so there is nothing to lock.
+        """
+        if cached_resource.is_read_only:
+            yield cached_resource.path
+            return
+
+        with cache_lock.locked_once_free(cached_resource.lock_path, timeout=None):
+            yield cached_resource.path
+
     def guard_refresh(self, cached_resource, refresh) -> str:
         """
-        A refresh cannot be staged: the resource is its own working copy. The
-        manifest is recorded here instead, so what the root claims never outlives
-        the source it was refreshed onto.
-
-        Which is also why it is held against another golem: there is no staging
-        directory standing between two of these, only the tree both are cleaning
-        and resetting.
+        Since a refresh cannot be staged, the manifest is updated here. Which is also
+        why it is locked against another golem.
         """
         self.check_identity(cached_resource)
 
-        with cache_lock.held(cached_resource.lock_path):
+        with cache_lock.locked_once_free(cached_resource.lock_path):
             self.record_manifest(cached_resource, fetched=refresh(cached_resource.path))
 
-        # TODO: Add a try catch like guard_install to recover or trigger a fallback mechanism when it
-        # fails. Ideas are: removing the source, or running a hook function to let the derived manager
-        # define how to recover.
+        # TODO: Add a try catch like guard_install to recover or trigger a fallback
+        # mechanism when it fails. Ideas are: removing the source, or running a hook
+        # function to let the derived manager define how to recover.
 
         return cached_resource.path
 
@@ -481,6 +594,67 @@ class CacheManager:
 
         return resources
 
+    def scan_build_profiles(self, cached_resource, compute_size=True):
+        """Walk every build profile and its builds under the cached resource."""
+        build_profiles = []
+        if not os.path.isdir(cached_resource.path):
+            return build_profiles
+
+        for name in sorted(os.listdir(cached_resource.path)):
+            if name == cache_configuration.SOURCE_DIRNAME:
+                continue
+
+            build_profile_path = os.path.join(cached_resource.path, name)
+            if not os.path.isdir(build_profile_path):
+                continue
+
+            build_profiles.append(
+                CachedBuildProfile(
+                    path=build_profile_path,
+                    cache_root=cached_resource.cache_root,
+                    is_read_only=cached_resource.is_read_only,
+                    size_bytes=(
+                        helpers.get_tree_size(build_profile_path) if compute_size else 0
+                    ),
+                    manifest=build_manifest.BuildProfileManifest.read_from_root(
+                        build_profile_path
+                    ),
+                    builds=self.scan_builds(
+                        cached_resource, build_profile_path, compute_size=compute_size
+                    ),
+                )
+            )
+
+        return build_profiles
+
+    def scan_builds(self, cached_resource, build_profile_path, compute_size=True):
+        """Walk the build directories under one build profile."""
+        builds = []
+
+        for name in sorted(os.listdir(build_profile_path)):
+            build_path = os.path.join(build_profile_path, name)
+            if not os.path.isdir(build_path):
+                continue
+
+            builds.append(
+                CachedBuild(
+                    path=build_path,
+                    cache_root=cached_resource.cache_root,
+                    is_read_only=cached_resource.is_read_only,
+                    size_bytes=(
+                        helpers.get_tree_size(build_path) if compute_size else 0
+                    ),
+                    manifest=build_manifest.BuildManifest.read_from_root(build_path),
+                )
+            )
+
+        return builds
+
+    @staticmethod
+    def remove_levels(levels):
+        """Delete the given build profile or build directories (see remove_cached)."""
+        return CacheManager.remove_cached(levels)
+
     @staticmethod
     def select(resources, pattern, use_regex=False):
         if not pattern:
@@ -517,16 +691,26 @@ class CacheManager:
         are never touched and are returned separately so the caller can report
         them. A resource that is no longer on disk is not reported as removed.
         """
+        return CacheManager.remove_cached(resources)
+
+    @staticmethod
+    def remove_cached(items):
+        """
+        Delete the given cache directories, whichever level they are.
+
+        A read-only location is never touched. And a directory that is already gone is
+        not reported as removed.
+        """
         removed = []
         skipped_read_only = []
-        for resource in resources:
-            if resource.is_read_only:
-                skipped_read_only.append(resource)
+        for item in items:
+            if item.is_read_only:
+                skipped_read_only.append(item)
                 continue
-            if not resource.exists():
+            if not os.path.isdir(item.path):
                 continue
-            helpers.remove_tree(resource.path)
-            removed.append(resource)
+            helpers.remove_tree(item.path)
+            removed.append(item)
         return removed, skipped_read_only
 
 

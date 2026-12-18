@@ -11,6 +11,52 @@ VALUE_NORMALIZERS = {
     "arch": target_platform.normalize_arch,
 }
 
+# The four a consumer settles for a dependency.
+# The rest are the host's or the toolchain's, so nobody asks for them on a dependency.
+ASKED_FIELDS = ("link", "runtime_link", "runtime_variant", "variant")
+
+# Every value a `when(...)` is evaluated against.
+# They are also the fields a lock's `resolved_for` can name.
+# Adding one means valuing it in `make_context_values` below.
+CONTEXT_FIELDS = ASKED_FIELDS + (
+    "osystem",
+    "arch",
+    "compiler",
+    "distribution",
+    "release",
+)
+
+
+def make_asked_values(context, dependency=None):
+    """
+    Value every field a consumer project settles for a dependency.
+
+    One entry per `ASKED_FIELDS`, which is why they sit together.
+    """
+    return {
+        "link": context.link(dependency),
+        "runtime_link": context.runtime_link(dependency),
+        "runtime_variant": context.runtime_variant(dependency),
+        "variant": context.variant(dependency),
+    }
+
+
+def make_context_values(context):
+    """
+    Value every field a `when(...)` can test, as a lock's `resolved_for` records them.
+
+    One entry per `CONTEXT_FIELDS`, which is why they sit together.
+    """
+    return {
+        **make_asked_values(context),
+        "osystem": context.osname(),
+        "arch": context.get_arch(),
+        "compiler": context.compiler(),
+        "distribution": context.distribution() or "",
+        "release": context.release() or "",
+    }
+
+
 # A value carrying any of this is an expression rather than a name, and is left
 # alone. No recipe writes one, and intersection() composes them out of values
 # normalized on the way in, so a composed expression is canonical already.
@@ -152,18 +198,7 @@ class Condition(object):
 
     @staticmethod
     def serialized_members():
-        return [
-            "variant",
-            "link",
-            "runtime_link",
-            "runtime_variant",
-            "osystem",
-            "arch",
-            "compiler",
-            "distribution",
-            "release",
-            "type",
-        ]
+        return list(CONTEXT_FIELDS) + ["type"]
 
     @staticmethod
     def serialize_to_json(o, avoid_lists=False):

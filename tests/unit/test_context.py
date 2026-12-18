@@ -1,4 +1,7 @@
+import optparse
 import os
+from contextlib import contextmanager
+
 import pytest
 from types import SimpleNamespace
 import json
@@ -6,6 +9,7 @@ import json
 from waflib.Tools import msvc
 
 from golemcpp.golem.resource_manager import ResourceManager
+from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem.resolved_version import ResolvedVersion
 from golemcpp.golem import safe_part
 from golemcpp.golem import (
@@ -24,9 +28,19 @@ from golemcpp.golem.cache_configuration import (
 from golemcpp.golem.cache_resolution_policy import CacheResolutionPolicy
 from golemcpp.golem.cache_directory import CacheDirectory
 from golemcpp.golem.context import Context
+from golemcpp.golem.context import Phase
 from golemcpp.golem.definition import Definition
 from golemcpp.golem.dependency import Dependency
 from golemcpp.golem.export_manifest import ExportManifest
+from golemcpp.golem.lockfile import Lock
+from golemcpp.golem.lockfile import LockEntry
+from golemcpp.golem.overrides_record import OverrideEffect
+from golemcpp.golem.overrides_record import OverridesRecord
+from golemcpp.golem import build_manifest
+from golemcpp.golem import overrides_record
+from golemcpp.golem.build_profile import BuildProfile
+from golemcpp.golem.requested_build import RequestedBuild
+from golemcpp.golem.source_id import SourceId
 from golemcpp.golem.project import Project
 from golemcpp.golem.dependency_manager import get_dependency_manager
 from golemcpp.golem.cookbook_manager import get_cookbook_manager
@@ -36,6 +50,8 @@ from golemcpp.golem.locator import Locator, generate_id
 from golemcpp.golem.source import Source
 from golemcpp.golem.resource_manager import make_revision_part
 from golemcpp.golem.dependency_manager import DependencyManager
+from golemcpp.golem.resource_manifest import ResourceKind
+from golemcpp.golem.resource_manifest import ResourceManifest
 from support import resolved_dependency
 from support import absolute_path, make_cache_configuration
 
@@ -67,6 +83,9 @@ def make_configure_context(project_qt=True, project_qtdir=""):
             variant="debug",
             link="shared",
             arch=None,  # unset, as it now is unless asked for
+            # The declared defaults: a root configure, told nothing.
+            resolved_arch=None,
+            resolved_compiler=None,
             project_dir=os.getcwd(),
             compile_commands=False,
             vscode=False,
@@ -332,19 +351,19 @@ def test_restore_options_env_upgrades_legacy_runtime_option():
     assert "runtime_variant" in restored
 
 
-def test_the_slug_carries_runtime_variant_on_every_platform():
+def test_the_build_profile_carries_runtime_variant_on_every_platform():
     # It used to appear on Windows alone. Dropping it elsewhere would let two
     # artifacts built against different CRTs share a directory.
     windows = make_runtime_context(runtime_variant="release")
-    assert windows.build_path() == "windows~x86_64~msvc-19.44~sh~r~sh~d"
+    assert str(windows.make_build_profile()) == "windows~x86_64~msvc-19.44~sh~r~sh~d"
 
     linux = make_runtime_context(runtime_variant="release")
     linux.osname = lambda: "linux"
     linux.compiler = lambda: "gcc-13.4.0"
-    assert linux.build_path() == "linux~x86_64~gcc-13.4.0~sh~r~sh~d"
+    assert str(linux.make_build_profile()) == "linux~x86_64~gcc-13.4.0~sh~r~sh~d"
 
 
-def test_the_slug_names_the_architecture_rather_than_a_word_size():
+def test_the_build_profile_names_the_architecture_rather_than_a_word_size():
     # The Windows branch read '64' if x86_64 else '32', so aarch64 and i686
     # produced one directory for two incompatible builds.
     arm = make_runtime_context(arch="aarch64")
@@ -352,12 +371,12 @@ def test_the_slug_names_the_architecture_rather_than_a_word_size():
     x86 = make_runtime_context(arch="i686")
     x86.compiler = lambda: "msvc-19.44"
 
-    assert arm.build_path() != x86.build_path()
-    assert "aarch64" in arm.build_path()
-    assert "i686" in x86.build_path()
+    assert arm.make_build_profile() != x86.make_build_profile()
+    assert arm.make_build_profile().arch == "aarch64"
+    assert x86.make_build_profile().arch == "i686"
 
 
-def test_a_dependency_gets_its_own_slug():
+def test_a_dependency_gets_its_own_build_profile():
     # Every field but the toolchain's may differ per dependency, which is what
     # the dep argument threads through.
     context = make_runtime_context(variant="debug")
@@ -368,7 +387,7 @@ def test_a_dependency_gets_its_own_slug():
         variant=["release"],
     )
 
-    assert context.build_path(dep) == "windows~x86_64~msvc-19.44~st~r~st~r"
+    assert str(context.make_build_profile(dep)) == "windows~x86_64~msvc-19.44~st~r~st~r"
 
 
 # The remote a project is exported under, which names the `conf` subtree its
@@ -564,10 +583,11 @@ def test_vs_platform_refuses_an_arch_visual_studio_cannot_build(arch):
 
 def test_the_target_is_unavailable_until_a_compiler_has_answered():
     context = make_runtime_context()
-    del context.context.options.resolved_arch
+    # The option's declared default: present, and holding nothing yet.
+    context.context.options.resolved_arch = None
 
     with pytest.raises(RuntimeError, match=r"not resolved yet"):
-        context.target()
+        context.target_platform()
 
 
 def test_selecting_flags_do_not_need_a_resolved_target():
@@ -655,7 +675,7 @@ def test_restore_normalizes_both_the_request_and_the_resolved_identity():
 def test_an_env_with_no_resolved_identity_is_not_given_one():
     # An env saved before resolution existed gets no invented value: reading
     # the target raises and asks for a reconfigure, rather than a guessed
-    # architecture reaching a build slug.
+    # architecture reaching a build profile.
     context = make_runtime_context()
     context.context.env = SimpleNamespace(
         OPTIONS=json.dumps(
@@ -897,11 +917,18 @@ def stub_dependency_manager(
             installs.append(refresh)
         return SimpleNamespace(source_path=source_path)
 
+    @contextmanager
+    def lock_resource(cached_resource):
+        """Held for the whole sub-invocation, which a stub has nothing to do about."""
+        yield cache_root
+
     monkeypatch.setattr(
         golem_context,
         "get_dependency_manager",
         lambda cache_configuration: SimpleNamespace(
-            get_cached_resource=lambda dep: cached_dep, install=install
+            get_cached_resource=lambda dep: cached_dep,
+            install=install,
+            lock_resource=lock_resource,
         ),
     )
 
@@ -911,9 +938,11 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
     context.resolved_overrides = "/tmp/overrides.json"
     context.get_dep_location = lambda dep: "/tmp/dep-export"
     context.get_dep_build_location = lambda dep: "/tmp/repo/build"
-    context.get_global_dependencies_configuration_file = (
-        lambda: "/tmp/global-dependencies.json"
+    context.make_requested_build_for = lambda dep: SimpleNamespace(id="deadbeef")
+    context.get_pending_lock_path = (
+        lambda: "/tmp/build/golem/asked/golemfile.lock.pending"
     )
+    context.get_resolve_directory = lambda: "/tmp/build/golem/resolve"
     context.get_only_update_dependencies_regex = lambda: ""
     # The cache options forwarded to the dependency sub-build are the flags the
     # settings spell, so the sub-build reaches the same caches with the same layout.
@@ -957,6 +986,19 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
     assert "--runtime-link=shared" in calls[0]
     assert "--runtime-variant=release" in calls[0]
     assert "--runtime=shared" not in calls[0]
+    # A resolve stands in a scratch of the root's, named by the ask's id, reads
+    # the lock as the walk has it so far, and exports nothing: --export is a
+    # switch for the build, carried along with the options configure persists.
+    # Joined the way the code joins it, since the separator is the platform's.
+    assert (
+        "--build-dir={}".format(os.path.join("/tmp/build/golem/resolve", "deadbeef"))
+        in calls[0]
+    )
+    assert "--lock=/tmp/build/golem/asked/golemfile.lock.pending" in calls[0]
+    assert "--export" in calls[0]
+    assert not any(arg.startswith("--export=") for arg in calls[0])
+    assert not any(arg.startswith("--resolved-dependencies") for arg in calls[0])
+    assert not any(arg.startswith("--global-dependencies") for arg in calls[0])
     # Path minimization settings are forwarded to the dependency sub-build so it
     # resolves cache paths with the same layout as the parent.
     assert "--cache-directory={}".format(cache_dir) in calls[0]
@@ -972,24 +1014,100 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
     )
 
 
-def test_run_dep_command_refuses_a_read_only_cache_location(monkeypatch):
-    # The command builds into the dependency's cache root, so a location that
-    # forbids writing is refused before anything runs.
+def test_a_miss_refuses_a_read_only_cache_location(monkeypatch):
+    # A build writes into the dependency's cache root, so a miss on a location
+    # that forbids writing is refused before anything runs. A resolve writes
+    # nothing there and is not refused.
     context = make_runtime_context(runtime_variant="release")
-    monkeypatch.setattr(golem_context.Logs, "info", lambda *args, **kwargs: None)
+    context.deps_resolve = False
+    context.get_dep_cached_resource = lambda dep: SimpleNamespace(
+        is_read_only=True, cache_root="/shared/cache"
+    )
+    context.read_dep_export_manifest = lambda dep: None
+    context.find_what_the_manifest_is_missing = lambda dep, manifest: "everything"
+    context.get_dep_include_location = lambda dep: "/nowhere/include"
+    monkeypatch.setattr(golem_context.Logs, "warn", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         helpers,
         "run_task",
         lambda *args, **kwargs: pytest.fail("ran a command from a read-only cache"),
     )
-    stub_dependency_manager(
-        monkeypatch, context, is_read_only=True, cache_root="/shared/cache"
+    dep = SimpleNamespace(
+        name="demo",
+        get_display_name=lambda: "demo",
+        resolve=lambda: None,
+        is_non_git_directory=lambda: False,
+        imports=[],
+        targets=[],
     )
 
     with pytest.raises(RuntimeError, match="read-only cache location /shared/cache"):
-        context.run_dep_command(
-            dep=Dependency(name="demo", version="1.0.0"), command="build"
-        )
+        context.dep_command(config=None, dep=dep, command="build", enable_env=True)
+
+
+def make_dep_for_a_build():
+    """Make the least a dependency needs to reach dep_command's build branch."""
+    return SimpleNamespace(
+        name="demo",
+        get_display_name=lambda: "demo",
+        resolve=lambda: None,
+        is_non_git_directory=lambda: False,
+        imports=[],
+        targets=[],
+    )
+
+
+def run_dep_command_for_a_build(monkeypatch, answers):
+    """Run dep_command over the gaps given, and return what it built."""
+    context = make_runtime_context(runtime_variant="release")
+    context.deps_resolve = False
+    stub_dependency_manager(monkeypatch, context)
+    monkeypatch.setattr(golem_context.Logs, "warn", lambda *args, **kwargs: None)
+
+    asked = list(answers)
+    context.read_build_readiness = lambda dep, command: asked.pop(0)
+    context.get_dep_build_location = lambda dep: "/tmp/built"
+    context.write_asked_record = lambda dep, path: None
+    context.use_dep = lambda config, dep: None
+
+    built = []
+    context.run_dep_command = lambda dep, command: built.append(command)
+
+    context.dep_command(
+        config=None, dep=make_dep_for_a_build(), command="build", enable_env=True
+    )
+
+    return built, asked
+
+
+def test_a_build_already_done_once_the_root_is_locked_is_not_run(monkeypatch):
+    # Another golem built what this one waited for. The gap that sent it to wait
+    # is filled by the time it gets the lock, so there is nothing left to run.
+    built, asked = run_dep_command_for_a_build(
+        monkeypatch,
+        [
+            golem_context.BuildReadiness(
+                needs_building=True, missing_artifacts=["libdemo.a"]
+            ),
+            golem_context.BuildReadiness(needs_building=False),
+        ],
+    )
+
+    assert built == []
+    assert asked == []
+
+
+def test_a_build_still_missing_once_the_root_is_locked_is_run(monkeypatch):
+    built, asked = run_dep_command_for_a_build(
+        monkeypatch,
+        [
+            golem_context.BuildReadiness(needs_building=True),
+            golem_context.BuildReadiness(needs_building=True),
+        ],
+    )
+
+    assert built == ["build"]
+    assert asked == []
 
 
 def test_run_dep_command_refreshes_the_repository_only_when_building(monkeypatch):
@@ -1005,7 +1123,9 @@ def test_run_dep_command_refreshes_the_repository_only_when_building(monkeypatch
         context.resolved_overrides = "/tmp/overrides.json"
         context.get_dep_location = lambda dep: "/tmp/dep-export"
         context.get_dep_build_location = lambda dep: "/tmp/repo/build"
-        context.get_global_dependencies_configuration_file = lambda: "/tmp/global.json"
+        context.make_requested_build_for = lambda dep: SimpleNamespace(id="deadbeef")
+        context.get_pending_lock_path = lambda: "/tmp/lock.pending"
+        context.get_resolve_directory = lambda: "/tmp/resolve"
         context.get_only_update_dependencies_regex = lambda: ""
         context.settings = get_settings(
             project_dir=absolute_path("tmp", "project"),
@@ -2302,6 +2422,42 @@ def declare_dependency(**fields):
     return dependency
 
 
+def make_lock_path_context(*, is_root):
+    """A context answering only where its lock and its pending lock go."""
+    context = Context.__new__(Context)
+    context.get_project_dir = lambda: absolute_path("proj")
+    context.make_golem_path = lambda path: os.path.join(
+        absolute_path("proj", "build", "golem"), path
+    )
+    context.is_root_project = lambda: is_root
+    return context
+
+
+def test_the_root_lock_sits_at_the_project_root():
+    context = make_lock_path_context(is_root=True)
+
+    assert context.get_lock_path() == absolute_path("proj", "golemfile.lock")
+
+
+def test_a_dependency_reads_the_lock_its_consumer_wrote_under_its_build_directory():
+    # The project directory a dependency stands in is a cache resource, which
+    # only a fetch writes to.
+    context = make_lock_path_context(is_root=False)
+
+    assert context.get_lock_path() == absolute_path(
+        "proj", "build", "golem", "asked", "golemfile.lock"
+    )
+
+
+def test_the_pending_lock_stays_under_the_build_directory():
+    # Scratch of a walk, wherever the lock it becomes is written.
+    context = make_lock_path_context(is_root=True)
+
+    assert context.get_pending_lock_path() == absolute_path(
+        "proj", "build", "golem", "asked", "golemfile.lock.pending"
+    )
+
+
 def test_two_declarations_coming_to_one_invocation_are_one_key():
     # What tells one sub-invocation from another is the source, how it is built
     # and what is asked of it -- never the local name.
@@ -2326,6 +2482,7 @@ def make_implying_context(project_dir, *dependencies):
     """A context that can imply a dependency from a reference."""
     context = make_dependency_context(*dependencies)
     context.project.project_dir = str(project_dir)
+    context.project.origin_dir = str(project_dir)
     context.get_project_dir = lambda: str(project_dir)
     return context
 
@@ -2355,3 +2512,472 @@ def test_one_entry_written_twice_is_gathered_once(tmp_path):
     context.project.definitions = [define("a", ["./mylib"]), define("b", ["./mylib"])]
 
     assert context.gather_dependency_references() == ["./mylib"]
+
+
+def make_resolve_context(tmp_path, resolved_compiler=None, resolved_arch=None):
+    """
+    A context for a plain waf command, the way `resolve` runs: no `load_envs`,
+    no `all_envs`, and an env that is whatever `environment()` assigns.
+    """
+    context = Context.__new__(Context)
+    context.project = None
+    context.settings = None
+    context.deps_resolve = False
+    context.context = SimpleNamespace(
+        # waf's own options object, since restoring persisted options replaces
+        # its __dict__ and a SimpleNamespace refuses that.
+        options=optparse.Values(
+            dict(
+                resolved_compiler=resolved_compiler,
+                # The request, which a told resolve must not read as the result.
+                arch="riscv64",
+                resolved_arch=resolved_arch,
+                targets="",
+                output_file="",
+                only_update_dependencies_regex="",
+            )
+        )
+    )
+    context.get_build_path = lambda: str(tmp_path)
+    return context
+
+
+def test_a_resolve_told_its_compiler_reads_no_c4che(tmp_path):
+    context = make_resolve_context(
+        tmp_path, resolved_compiler="gcc-15.2.0", resolved_arch="x64"
+    )
+
+    context.restore_resolved_environment()
+
+    assert context.compiler() == "gcc-15.2.0"
+    assert context.context.options.resolved_arch == "x86_64"
+    assert context.target_platform().arch == "x86_64"
+    assert not (tmp_path / "c4che").exists()
+
+
+def test_a_resolve_told_nothing_reads_the_c4che_its_configure_wrote(tmp_path):
+    from waflib.ConfigSet import ConfigSet
+
+    configured = ConfigSet()
+    configured.CXX_NAME = "clang"
+    configured.CC_VERSION = ("17", "0", "1")
+    configured.OPTIONS = json.dumps(
+        {
+            "resolved_arch": "aarch64",
+            "runtime_link": "shared",
+            "targets": "",
+            "only_update_dependencies_regex": "",
+            "output_file": "",
+        }
+    )
+    (tmp_path / "c4che").mkdir()
+    configured.store(str(tmp_path / "c4che" / "main_cache.py"))
+    context = make_resolve_context(tmp_path)
+
+    configured = context.load_environment_from_file()
+    context.restore_configured_environment(configured)
+
+    assert context.compiler() == "clang-17.0.1"
+    assert context.context.options.resolved_arch == "aarch64"
+
+
+def test_a_resolve_before_any_configure_is_refused_by_name(tmp_path):
+    context = make_resolve_context(tmp_path)
+
+    assert context.get_phase() is Phase.CONFIGURE
+    with pytest.raises(RuntimeError, match="golem configure"):
+        context.environment()
+
+
+def write_configured_environment(tmp_path):
+    from waflib.ConfigSet import ConfigSet
+
+    (tmp_path / "c4che").mkdir()
+    ConfigSet().store(str(tmp_path / "c4che" / "main_cache.py"))
+
+
+def test_the_phase_is_read_off_the_context_the_disk_and_the_parent(tmp_path):
+    # A plain context, nothing told: the root's resolve, at CONFIGURE until its
+    # own configure has run.
+    root = make_resolve_context(tmp_path)
+    assert root.get_phase() is Phase.CONFIGURE
+    write_configured_environment(tmp_path)
+    assert root.get_phase() is Phase.RESOLVE
+
+    # A build context stands at BUILD once configured, and at CONFIGURE before.
+    build = make_resolve_context(tmp_path)
+    build.context.load_envs = lambda: None
+    assert build.get_phase() is Phase.BUILD
+    unconfigured = make_resolve_context(tmp_path / "elsewhere")
+    unconfigured.context.load_envs = lambda: None
+    assert unconfigured.get_phase() is Phase.CONFIGURE
+
+
+def test_a_dependency_resolve_is_never_at_configure(tmp_path):
+    # Handed its toolchain, a dependency's resolve runs before its configure
+    # by design, whether or not an earlier run left a c4che behind.
+    child = make_resolve_context(
+        tmp_path, resolved_compiler="gcc-15.2.0", resolved_arch="x86_64"
+    )
+    assert child.get_phase() is Phase.RESOLVE
+    write_configured_environment(tmp_path)
+    assert child.get_phase() is Phase.RESOLVE
+
+
+def test_a_child_configure_refuses_a_toolchain_its_parent_did_not_find(tmp_path):
+    from golemcpp.golem.resolved_toolchain import ResolvedToolchain
+
+    context = make_resolve_context(tmp_path)
+    context.context.options.project_dir = "/cache/@zlib/source"
+    told = ResolvedToolchain(compiler="gcc-15.2.0", arch="x86_64")
+    found = ResolvedToolchain(compiler="clang-17.0.1", arch="x86_64")
+
+    with pytest.raises(RuntimeError) as refusal:
+        context.refuse_a_toolchain_disagreeing_with_the_parent(found, told)
+
+    message = str(refusal.value)
+    assert "/cache/@zlib/source" in message
+    assert "clang-17.0.1 here, gcc-15.2.0 for the parent" in message
+
+
+SETTLED_REVISION = "65ee68451d8eb2b5f3a30b410476ab83deb3289b"
+
+
+def make_settling_context():
+    """A context answering only how a dependency is settled on a resolution."""
+    return Context.__new__(Context)
+
+
+def make_answer(reference="v3.12.0", revision=SETTLED_REVISION):
+    """What an earlier resolve in the tree landed on, as a lock entry holds it."""
+    return BuildResolution(
+        version=ResolvedVersion(reference=reference, revision=revision)
+    )
+
+
+def test_a_request_already_answered_is_not_resolved_again(monkeypatch):
+    # An ancestor or an earlier sibling asked the same source at the same
+    # version: the answer is adopted, and Git is not asked again.
+    dependency = declare_dependency(
+        name="json", repository="https://host/json.git", version="^3.0.0"
+    )
+    queried = []
+    monkeypatch.setattr(Dependency, "resolve", lambda self: queried.append(self.name))
+
+    make_settling_context().settle_dependency(
+        dependency, make_answer(), allow_resolve=True
+    )
+
+    assert queried == []
+    assert dependency.resolved.version.reference == "v3.12.0"
+    assert dependency.resolved.version.revision == SETTLED_REVISION
+
+
+def test_a_request_nobody_answered_is_resolved(monkeypatch):
+    dependency = declare_dependency(
+        name="json", repository="https://host/json.git", version="^3.0.0"
+    )
+    queried = []
+    monkeypatch.setattr(Dependency, "resolve", lambda self: queried.append(self.name))
+
+    make_settling_context().settle_dependency(dependency, None, allow_resolve=True)
+
+    assert queried == ["json"]
+
+
+def test_a_request_the_lock_does_not_answer_stays_unresolved(monkeypatch):
+    # What a build does with a declaration its lock never saw: nothing, so
+    # `get_dep_build_location` is the one refusing it.
+    dependency = declare_dependency(
+        name="json", repository="https://host/json.git", version="^3.0.0"
+    )
+    queried = []
+    monkeypatch.setattr(Dependency, "resolve", lambda self: queried.append(self.name))
+    # The miss goes to Logs.info whatever the caller reports with, since a build
+    # has to see it.
+    reported = []
+    monkeypatch.setattr(
+        golem_context.Logs, "info", lambda message: reported.append(message)
+    )
+
+    make_settling_context().settle_dependency(dependency, None)
+
+    assert queried == []
+    assert not dependency.resolved.version
+    assert reported == ["json: not in the lock"]
+
+
+def make_overrides_record_context(tmp_path, lock=None):
+    """A context answering only what the overrides changed, and where it goes."""
+    context = Context.__new__(Context)
+    context.overrides_changes = []
+    context.overrides_record = None
+    context.lock = lock
+    context.make_golem_path = lambda path: os.path.join(str(tmp_path), "golem", path)
+    return context
+
+
+def test_the_overrides_record_sits_with_the_ask_record(tmp_path):
+    context = make_overrides_record_context(tmp_path)
+
+    assert context.get_overrides_record_path() == os.path.join(
+        str(tmp_path), "golem", "asked", "overrides.json"
+    )
+
+
+def test_an_overridden_dependency_is_recorded_against_its_lock_entry(tmp_path):
+    # The id pairs the effect with the request and the resolution, and the
+    # identity names the source without that pairing.
+    request = RequestedBuild(location="git+https://host/json.git#^4.0.0", link="shared")
+    lock = Lock()
+    lock.add(
+        LockEntry(
+            request=request,
+            resolved=BuildResolution(identity=SourceId.parse("@json@@host")),
+        )
+    )
+    context = make_overrides_record_context(tmp_path, lock=lock)
+    context.make_requested_build_for = lambda dep: request
+    dependency = declare_dependency(repository="https://host/json.git")
+    context.overrides_changes = [(dependency, {"version": ("^3.0.0", "^4.0.0")})]
+
+    context.settle_overrides_record()
+
+    assert context.get_overrides_record().effects == {
+        request.id: OverrideEffect(
+            id=request.id,
+            identity="@json@@host",
+            changed={"version": {"from": "^3.0.0", "to": "^4.0.0"}},
+        )
+    }
+
+
+def test_a_command_that_resolves_nothing_reads_what_the_resolve_left(tmp_path):
+    context = make_overrides_record_context(tmp_path)
+    written = OverridesRecord()
+    written.add(
+        OverrideEffect(
+            id="aaaa1111",
+            identity="@json@@host",
+            changed={"link": {"from": "static", "to": "shared"}},
+        )
+    )
+    written.write(context.get_overrides_record_path())
+
+    assert context.get_overrides_record() == written
+
+
+# -- what each level of the cache records about itself -------------------------
+
+
+def make_lock_entry():
+    """Make one lock entry, as a resolve settles it."""
+    return LockEntry(
+        request=RequestedBuild(
+            location="git+https://github.com/example/d.git#^3.0.0", link="shared"
+        ),
+        resolved=BuildResolution(
+            locator="https://github.com/example/d.git",
+            kind="git",
+            identity=SourceId.parse("@d@example@github.com"),
+            version=ResolvedVersion(reference="v3.2.0", revision="d9f0" * 10),
+        ),
+        built="c02d5f88",
+    )
+
+
+def make_dep_of_a_build():
+    """Make a dependency asking for nothing, so its build profile is the build's own."""
+    return SimpleNamespace(
+        runtime_link=None, runtime_variant=None, link=None, variant=None
+    )
+
+
+def make_cached_resource_of_a_build(resource_root, is_read_only=False):
+    """Make a resolved dependency, with the manifest a touch needs at its root."""
+    ResourceManifest.create(
+        kind=ResourceKind.DEPENDENCY,
+        cache_key="d",
+        source={
+            "type": "git",
+            "locator": "https://github.com/example/d.git",
+            "resolved": {"reference": "v3.2.0", "revision": "d9f0" * 10},
+        },
+    ).write_to_root(str(resource_root))
+
+    return SimpleNamespace(path=str(resource_root), is_read_only=is_read_only)
+
+
+def make_context_over_a_build(tmp_path, entry, is_read_only=False):
+    """Make a context whose lock holds one dependency, built under tmp_path."""
+    context = make_runtime_context(runtime_variant="release")
+    context.lock = Lock(entries={entry.id: entry})
+    context.make_requested_build_for = lambda dep: entry.request
+    context.get_dep_build_profile_location = lambda dep: str(tmp_path / "build_profile")
+    context.get_dep_build_location = lambda dep: str(
+        tmp_path / "build_profile" / entry.built
+    )
+    context.get_overrides_record = lambda: overrides_record.OverridesRecord()
+    return context
+
+
+def test_a_build_directory_and_the_build_profile_over_it_each_get_a_manifest(tmp_path):
+    # Golem reads each level by opening one well-known file at its root, never by
+    # looking at what sits inside it.
+    entry = make_lock_entry()
+    context = make_context_over_a_build(tmp_path, entry)
+    build_location = str(tmp_path / "build_profile" / entry.built)
+
+    context.write_asked_record(dep=make_dep_of_a_build(), build_location=build_location)
+
+    profile_manifest = build_manifest.BuildProfileManifest.read_from_root(
+        str(tmp_path / "build_profile")
+    )
+    built = build_manifest.BuildManifest.read_from_root(build_location)
+    assert BuildProfile.from_dict(
+        profile_manifest.build_profile
+    ) == context.make_build_profile(None)
+    assert (built.id, built.built) == (entry.id, entry.built)
+    assert built.request == entry.request.to_dict()
+    assert built.resolved == entry.resolved.to_dict()
+    # The third part of the record stays the file beside it, uncopied.
+    assert os.path.isfile(os.path.join(build_location, built.lock))
+
+
+def test_a_level_is_never_stamped_older_than_what_sits_under_it(tmp_path):
+    # A container is never older than what it contains, so a stale build profile means
+    # every build under it is stale too. The build is written and touched first
+    # for that, each timestamp being taken as it is written.
+    entry = make_lock_entry()
+    context = make_context_over_a_build(tmp_path, entry)
+    cached_resource = make_cached_resource_of_a_build(tmp_path)
+    build_location = str(tmp_path / "build_profile" / entry.built)
+
+    context.write_asked_record(dep=make_dep_of_a_build(), build_location=build_location)
+
+    build_profile = build_manifest.BuildProfileManifest.read_from_root(
+        str(tmp_path / "build_profile")
+    )
+    built = build_manifest.BuildManifest.read_from_root(build_location)
+    assert build_profile.last_used_at >= built.last_used_at
+
+    for root, cls in (
+        (build_location, build_manifest.BuildManifest),
+        (str(tmp_path / "build_profile"), build_manifest.BuildProfileManifest),
+        (str(tmp_path), ResourceManifest),
+    ):
+        written = cls.read_from_root(root)
+        written.last_used_at = "2020-01-01T00:00:00+00:00"
+        written.write_to_root(root)
+
+    context.touch_what_a_dependency_uses(make_dep_of_a_build(), cached_resource)
+
+    resource = ResourceManifest.read_from_root(str(tmp_path))
+    build_profile = build_manifest.BuildProfileManifest.read_from_root(
+        str(tmp_path / "build_profile")
+    )
+    built = build_manifest.BuildManifest.read_from_root(build_location)
+    assert resource.last_used_at >= build_profile.last_used_at >= built.last_used_at
+
+
+def test_a_build_profile_that_already_has_a_manifest_is_left_alone(tmp_path):
+    # The first project needing the directory writes it, and nobody writes it
+    # twice.
+    entry = make_lock_entry()
+    context = make_context_over_a_build(tmp_path, entry)
+    context.write_build_profile_manifest(dep=make_dep_of_a_build())
+    written = build_manifest.BuildProfileManifest.read_from_root(
+        str(tmp_path / "build_profile")
+    )
+
+    context.write_build_profile_manifest(dep=make_dep_of_a_build())
+
+    assert (
+        build_manifest.BuildProfileManifest.read_from_root(
+            str(tmp_path / "build_profile")
+        ).created_at
+        == written.created_at
+    )
+
+
+def test_using_a_dependency_is_recorded_at_every_level_naming_it(tmp_path):
+    # The three levels are touched in the same call, so a resource is never older
+    # than its build profiles and a build profile never older than its builds.
+    entry = make_lock_entry()
+    context = make_context_over_a_build(tmp_path, entry)
+    cached_resource = make_cached_resource_of_a_build(tmp_path)
+    context.write_asked_record(
+        dep=make_dep_of_a_build(),
+        build_location=str(tmp_path / "build_profile" / entry.built),
+    )
+    long_ago = "2020-01-01T00:00:00+00:00"
+    for cls, root in (
+        (ResourceManifest, str(tmp_path)),
+        (build_manifest.BuildProfileManifest, str(tmp_path / "build_profile")),
+        (build_manifest.BuildManifest, str(tmp_path / "build_profile" / entry.built)),
+    ):
+        written = cls.read_from_root(root)
+        written.last_used_at = long_ago
+        written.write_to_root(root)
+
+    context.touch_what_a_dependency_uses(make_dep_of_a_build(), cached_resource)
+
+    assert ResourceManifest.read_from_root(str(tmp_path)).last_used_at > long_ago
+    assert (
+        build_manifest.BuildProfileManifest.read_from_root(
+            str(tmp_path / "build_profile")
+        ).last_used_at
+        > long_ago
+    )
+    assert (
+        build_manifest.BuildManifest.read_from_root(
+            str(tmp_path / "build_profile" / entry.built)
+        ).last_used_at
+        > long_ago
+    )
+
+
+def test_nothing_is_recorded_in_a_read_only_cache(tmp_path):
+    entry = make_lock_entry()
+    context = make_context_over_a_build(tmp_path, entry)
+    cached_resource = make_cached_resource_of_a_build(tmp_path, is_read_only=True)
+    context.write_asked_record(
+        dep=make_dep_of_a_build(),
+        build_location=str(tmp_path / "build_profile" / entry.built),
+    )
+    long_ago = "2020-01-01T00:00:00+00:00"
+    for cls, root in (
+        (ResourceManifest, str(tmp_path)),
+        (build_manifest.BuildProfileManifest, str(tmp_path / "build_profile")),
+    ):
+        written = cls.read_from_root(root)
+        written.last_used_at = long_ago
+        written.write_to_root(root)
+
+    context.touch_what_a_dependency_uses(make_dep_of_a_build(), cached_resource)
+
+    assert ResourceManifest.read_from_root(str(tmp_path)).last_used_at == long_ago
+    assert (
+        build_manifest.BuildProfileManifest.read_from_root(
+            str(tmp_path / "build_profile")
+        ).last_used_at
+        == long_ago
+    )
+
+
+def test_a_build_the_lock_does_not_name_records_nothing(tmp_path):
+    entry = make_lock_entry()
+    context = make_context_over_a_build(tmp_path, entry)
+    context.lock = Lock(entries={})
+
+    # Nothing to read and nothing written, the level not being there yet.
+    context.touch_what_a_dependency_uses(
+        make_dep_of_a_build(), make_cached_resource_of_a_build(tmp_path)
+    )
+
+    assert (
+        build_manifest.BuildProfileManifest.read_from_root(
+            str(tmp_path / "build_profile")
+        )
+        is None
+    )

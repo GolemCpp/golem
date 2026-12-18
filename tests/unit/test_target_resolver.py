@@ -276,7 +276,7 @@ def test_a_coarse_answer_counts_as_an_answer(warnings):
 
 
 def test_the_settled_target_is_reported():
-    # The answer reaches the slug, the advertisement and every arch condition,
+    # The answer reaches the build profile, the advertisement and every arch condition,
     # so a build settling on the wrong one is wrong everywhere and visible
     # nowhere. On a host nobody has run Golem on, this line is the diagnosis.
     resolver = answering(

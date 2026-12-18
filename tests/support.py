@@ -5,6 +5,8 @@ is about.
 """
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 from golemcpp.golem import helpers
@@ -18,6 +20,42 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # The commit a stubbed fetch reports having landed on.
 STUB_HEAD = "cafebabecafebabecafebabecafebabecafebabe"
+
+# What another golem runs to find out whether it would have to wait for a root.
+TRY_LOCKING_A_ROOT = """
+import sys
+
+from golemcpp.golem import cache_lock
+
+try:
+    with cache_lock.locked_once_free(sys.argv[1], timeout=0):
+        print("free")
+except RuntimeError:
+    print("locked")
+"""
+
+
+def locked_by_another_golem(lock_path) -> bool:
+    """
+    Whether another golem would have to wait for this root right now.
+
+    Asked from another process, since a root this one holds is free to take again
+    here (see cache_lock.LOCKED_HERE), and another process is what the lock is
+    against in the first place.
+    """
+    environment = dict(os.environ)
+    environment["PYTHONPATH"] = str(ROOT / "src")
+
+    probed = subprocess.run(
+        [sys.executable, "-c", TRY_LOCKING_A_ROOT, str(lock_path)],
+        capture_output=True,
+        text=True,
+        env=environment,
+        check=True,
+    )
+
+    # The announcement comes out first, so the answer is the last line.
+    return probed.stdout.strip().splitlines()[-1] == "locked"
 
 
 def stub_git_probes(

@@ -152,6 +152,33 @@ def test_apply_overrides_keeps_what_an_override_does_not_set():
     assert dependency.variant == ["release"]
 
 
+def test_apply_overrides_reports_what_it_changed():
+    # Both halves, since the declaration no longer holds what it asked for once
+    # the patch is written onto it.
+    dependency = make_dependency(repository="https://host/json.git", version="^3.0.0")
+    dependency.link = ["static"]
+    override = make_dependency(repository="https://host/json.git", version="^4.0.0")
+    override.link = ["shared"]
+
+    changed = apply_overrides([override], [dependency])
+
+    assert changed == [
+        (
+            dependency,
+            {"version": ("^3.0.0", "^4.0.0"), "link": (["static"], ["shared"])},
+        )
+    ]
+
+
+def test_apply_overrides_reports_nothing_where_it_changed_nothing():
+    # An override naming a dependency, and the value it names already in place.
+    dependency = make_dependency(repository="https://host/json.git", version="^3.0.0")
+    override = make_dependency(repository="https://host/json.git", version="^3.0.0")
+
+    assert apply_overrides([override], [dependency]) == []
+    assert apply_overrides([], [dependency]) == []
+
+
 def test_apply_overrides_never_writes_the_source_members():
     # An override says which dependency is meant by its source; overwriting it
     # would repoint the dependency instead of patching it.

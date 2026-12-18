@@ -5,6 +5,7 @@ from golemcpp.golem.configuration import Configuration
 from golemcpp.golem.condition_expression import ConditionExpression
 from golemcpp.golem.helpers import *
 from golemcpp.golem import source_location
+from golemcpp.golem import requested_build
 from golemcpp.golem.locator import Locator
 from golemcpp.golem.requested_source import RequestedSource
 from golemcpp.golem.dependency_resolution import DependencyResolution
@@ -14,6 +15,7 @@ from golemcpp.golem.version import Version
 from golemcpp.golem import version_resolver
 from golemcpp.golem.version_resolver import VersionResolver
 from collections import OrderedDict
+from waflib import Logs
 
 # The members naming where a dependency comes from, at most one of which a
 # dependency declares.
@@ -78,7 +80,7 @@ class Dependency(Configuration):
         self.shallow = shallow
         # Where this dependency lives in the caches, once a DependencyManager has
         # worked it out. Not part of serialized_members, so a dependency restored
-        # from a dependencies.json comes back without one.
+        # from an export comes back without one.
         self.cached_resource = None
         self.dynamically_added = False
         # Implied by a `deps=` entry that matches no dependency declaration in the
@@ -105,6 +107,30 @@ class Dependency(Configuration):
         # Where this dependency was found to come from.
         # Normalized, so two spellings of one place are one key.
         return self.resolved.locator
+
+    def requested_location(self):
+        """
+        Compose everything a location holds in one field (the kind, the locator,
+        the version)
+        """
+        if self.location:
+            if self.is_declared_by_identity():
+                identity, _ = source_location.split_version(self.location)
+                return requested_build.compose_identity(identity, self.version)
+            kind, locator = source_location.split_kind(self.location)
+            locator, _ = source_location.split_version(locator)
+            return requested_build.compose_location(
+                kind or self.resolved.kind, locator, self.version
+            )
+        if self.directory:
+            return requested_build.compose_location(
+                source.SOURCE_TYPE_DIRECTORY, self.directory
+            )
+        if self.repository:
+            return requested_build.compose_location(
+                source.SOURCE_TYPE_GIT, self.repository, self.version
+            )
+        raise ValueError("dependency '{}' declares no source".format(self.name))
 
     def requested_source(self):
         # What this dependency asks for. The locator is the resolved one: a
@@ -302,6 +328,17 @@ class Dependency(Configuration):
         version_resolver.report_resolution(self.name, self.version, resolved)
         return self.resolved.version
 
+    def report_resolution(self, report=Logs.debug):
+        """Report what this dependency asked for and what it landed on."""
+        report(
+            "{}: {} -> {} ({})".format(
+                self.get_display_name(),
+                self.version,
+                self.resolved.version.reference,
+                self.resolved.version.revision,
+            )
+        )
+
     def build(self, context, config):
         context.dep_command(config, self, "build", False)
 
@@ -369,23 +406,3 @@ class Dependency(Configuration):
         dependency = Dependency()
         dependency.read_json(o)
         return dependency
-
-    @staticmethod
-    def save_cache(dependencies):
-        cache = []
-
-        for dependency in dependencies:
-            json = Dependency.serialize_to_json(dependency, avoid_lists=True)
-            cache.append(json)
-
-        return cache
-
-    @staticmethod
-    def load_cache(cache):
-        dependencies = []
-
-        for item in cache:
-            dependency = Dependency.unserialize_from_json(item)
-            dependencies.append(dependency)
-
-        return dependencies

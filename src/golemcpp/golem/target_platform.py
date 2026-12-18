@@ -3,7 +3,7 @@ What a build is *for*: an operating system and an architecture.
 
 **Identity** is the canonical name. It is *total*: every input maps to a stable
 string, and an architecture nobody here has heard of keeps its own name rather
-than becoming nothing. Identity is what ends up in a build slug and in what a
+than becoming nothing. Identity is what ends up in a build profile and in what a
 built artifact advertises about itself, so it has to exist for every target,
 including the ones this file does not recognise.
 
@@ -307,7 +307,7 @@ TRIPLE_SUFFIX_LEVEL = re.compile(r"\d+$")
 # The rest are missing an *ABI*, and their triples cannot supply one either:
 # `riscv64-linux-gnu` is the tuple for both lp64 and lp64d, and lp64 is soft
 # float, so the two do not link. Passing the bare name through would put a
-# target into a build slug that is not a target, and would refuse an explicit
+# target into a build profile that is not a target, and would refuse an explicit
 # --arch=riscv64-lp64d for disagreeing with its own compiler.
 FAMILY_ARCH_FIELDS = ("arm", "mips64el", "riscv32", "riscv64")
 
@@ -733,7 +733,7 @@ class TargetPlatform:
     What this build is for, as one value.
 
     Both halves are required, because there is no valid default. A target that
-    was never decided in the first place reaches a build slug and an advertisement,
+    was never decided in the first place reaches a build profile and an advertisement,
     where it becomes a claim about an artifact that may not be true.
     """
 
@@ -743,7 +743,7 @@ class TargetPlatform:
     def __post_init__(self):
         # Normalizing in the constructor rather than around it is what makes the
         # canonical form an invariant of the type: a target built any other way
-        # cannot carry a spelling that would reach a build slug unnormalized,
+        # cannot carry a spelling that would reach a build profile unnormalized,
         # which is the failure this whole model exists to remove.
         object.__setattr__(self, "osystem", normalize_osystem(self.osystem))
         object.__setattr__(self, "arch", normalize_arch(self.arch))

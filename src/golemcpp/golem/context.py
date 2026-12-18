@@ -12,17 +12,23 @@ import subprocess
 import stat
 import string
 import copy
+import enum
+from dataclasses import dataclass
+from dataclasses import replace
 
 from datetime import datetime
 from collections import OrderedDict
 from pathlib import Path
 
-from waflib import Logs, Task
+from waflib import Build, Logs, Task
+from waflib.ConfigSet import ConfigSet
 from waflib.Tools import msvc
 
 from golemcpp.golem.module import Module
 from golemcpp.golem.cache_configuration import get_cache_configuration
+from golemcpp.golem import build_manifest
 from golemcpp.golem import cache_configuration
+from golemcpp.golem import resource_manifest
 from golemcpp.golem.configuration import Configuration
 from golemcpp.golem.cache_manager import get_cache_manager
 from golemcpp.golem.tool_manager import get_tool_manager
@@ -30,19 +36,29 @@ from golemcpp.golem.dependency_manager import get_dependency_manager
 from golemcpp.golem.overlay_manager import get_overlay_manager
 from golemcpp.golem.cookbook_manager import get_cookbook_manager
 from golemcpp.golem import overrides
-from golemcpp.golem import directory_fetcher
+from golemcpp.golem import overrides_record
+from golemcpp.golem import directory_origin_record
+from golemcpp.golem.directory_origin_record import DirectoryOriginRecord
 from golemcpp.golem import helpers
 from golemcpp.golem import network
-from golemcpp.golem import safe_part
 from golemcpp.golem import settings
 from golemcpp.golem import project_file
 from golemcpp.golem.project import Project
 from golemcpp.golem.build_arguments import BuildArguments
 from golemcpp.golem.dependency import Dependency
 from golemcpp.golem import dependency_reference
-from golemcpp.golem import build_slug
+from golemcpp.golem import build_profile
 from golemcpp.golem import target_platform
 from golemcpp.golem import target_resolver
+from golemcpp.golem import resolved_toolchain
+from golemcpp.golem import advertisement_store
+from golemcpp.golem import lockfile
+from golemcpp.golem.lockfile import Lock
+from golemcpp.golem.lockfile import LockEntry
+from golemcpp.golem.lockfile import Lockfile
+from golemcpp.golem.requested_build import RequestedBuild
+from golemcpp.golem.build_resolution import BuildResolution
+from golemcpp.golem import condition
 from golemcpp.golem.target_platform import TargetPlatform
 from golemcpp.golem import locator
 from golemcpp.golem.source import Source
@@ -59,6 +75,42 @@ from golemcpp.golem.artifact import Artifact
 from golemcpp.golem.package_msi import package_msi
 from golemcpp.golem.package_dmg import package_dmg
 
+# What a build exports, and where the export writes it before it is complete.
+EXPORTS_DIRNAME = "exports"
+PENDING_EXPORTS_DIRNAME = "exports.pending"
+
+
+@dataclass(frozen=True)
+class BuildReadiness:
+    """
+    Combines the build state of a dependency in cache, with what the current command
+    wants, to guard and decide what should be done and if it can be done.
+    """
+
+    # Content of the export manifest (see ExportManifest).
+    manifest: object = None
+    # What's missing from the export manifest that the current request needs.
+    missing_from_manifest: object = None
+    # Any missing file (e.g. ExportManifest, ExportedConfiguration)
+    missing: str = None
+    # Any artifact the exported configuration promises and that couldn't be found.
+    missing_artifacts: list = None
+    # Whether a build command is running and if missing artifacts require a build.
+    needs_building: bool = False
+
+
+class Phase(enum.Enum):
+    """
+    Golem's invocation cycle: configure, then resolve, then build.
+    """
+
+    # The project isn't configured yet.
+    CONFIGURE = "configure"
+    # The project is resolving.
+    RESOLVE = "resolve"
+    # The project is building: build, export, dependencies, package.
+    BUILD = "build"
+
 
 class Context:
     def __init__(self, context):
@@ -68,9 +120,9 @@ class Context:
 
         self.load_project()
 
-        self.resolved_dependencies_path = None
-        # Where the lock goes once resolve_recursively is done.
-        self.dependencies_save_path = None
+        # The lock of this project under this context
+        self.lock = None
+
         self.compiler_commands = []
         self.deps_to_resolve = []
 
@@ -88,6 +140,13 @@ class Context:
         self.script_building_config = None
 
         self.resolved_overrides = ""
+
+        # The changes applied by the overrides on this project's own dependencies, as
+        # reported by apply_overrides.
+        self.overrides_changes = []
+
+        # The file that records the changes applied by the overrides.
+        self.overrides_record = None
 
         self.cache_configuration = None
         self.repository = None
@@ -153,20 +212,6 @@ class Context:
             )
             self.module = None
 
-    def get_dependencies_json_path(self):
-
-        # Beside all_dependencies.json, in the build directory: golem writes it
-        # and golem reads it, so a project has no reason to carry it.
-        deps_cache_file_json = self.make_build_path("dependencies.json")
-
-        if self.context.options.resolved_dependencies_directory:
-            deps_cache_file_json = os.path.join(
-                self.context.options.resolved_dependencies_directory,
-                "dependencies.json",
-            )
-
-        return deps_cache_file_json
-
     @staticmethod
     def make_dependency_unique_identifier(dependency):
         return "{}_{}_{}_{}_{}".format(
@@ -191,65 +236,66 @@ class Context:
         )
 
     def load_resolved_dependencies(self):
-        overrides_configuration = self.load_overrides_configuration()
-        if overrides_configuration:
-            overrides.apply_overrides(overrides_configuration, self.project.deps)
+        """
+        Load resolved dependencies in the lock for this context.
+        """
 
-        if self.resolved_dependencies_path is not None:
+        # Lock already loaded
+
+        if self.lock is not None:
             return
 
-        deps_cache_file_json = self.get_dependencies_json_path()
+        # No lock file is only acceptable if there is no declared dependencies
 
-        if os.path.exists(deps_cache_file_json):
-            print("Found " + str(deps_cache_file_json))
-            self.load_dependencies_json(deps_cache_file_json)
-            self.resolved_dependencies_path = deps_cache_file_json
-        else:
-            print("No dependencies cache found")
+        if not os.path.isfile(self.get_lock_path()):
+            if self.list_declared_dependencies():
+                raise RuntimeError(
+                    "No lock at {}: run golem resolve first".format(
+                        self.get_lock_path()
+                    )
+                )
+            return
 
-    def load_dependencies_json_cache(self):
-        deps_cache_file_json = self.get_dependencies_json_path()
-        if not os.path.exists(deps_cache_file_json):
-            return None
-        cache = None
-        with open(deps_cache_file_json, "r") as fp:
-            cache = json.load(fp)
-        cached_dependencies = Dependency.load_cache(cache=cache)
-        return cached_dependencies
+        print("Found " + self.get_lock_path())
 
-    def load_cached_dependencies_to_keep(self):
-        if not self.get_only_update_dependencies_regex():
-            return []
+        # Settle what the dependencies hold by using the overrides and the cookbooks
 
-        cached_dependencies = self.load_dependencies_json_cache()
+        self.settle_declarations()
 
-        if not cached_dependencies:
-            return []
+        # Read the lock
 
-        pattern = re.compile(self.get_only_update_dependencies_regex())
+        held = self.read_lock_for_this_context()
+        if held is None:
+            raise RuntimeError(
+                "The lock was not resolved for this configuration: run golem "
+                "resolve first"
+            )
+        self.lock = held
 
-        dependencies_to_keep = []
-        for dependency in cached_dependencies:
-            if not pattern.match(dependency.resolved.locator):
-                dependencies_to_keep.append(dependency)
+        # Update the project dependencies
 
-        return dependencies_to_keep
+        for dependency in self.list_declared_dependencies():
+            # Match exacly by the whole request. In case a request drifts (link change),
+            # it prevents matching an unrelated resolution.
+            entry = self.lock.entries.get(self.make_requested_build_for(dependency).id)
+            resolved = entry.resolved if entry else None
+            self.settle_dependency(dependency, resolved, report=Logs.info)
 
     def settle_dependency_identities(self):
         """
-        Fill in where each dependency written as an identity comes from.
+        Settle where each dependency written as an identity comes from.
 
-        Cookbooks are where the information is.
-
-        `golem build` only reads the locator back out of the lock (dependencies.json).
+        Cookbooks are where the information is. So they are made available here, either
+        fetched or read out, depending on if at resolve time.
         """
+        declared = [dep for dep in self.project.deps if dep.is_declared_by_identity()]
+        if not declared:
+            return
+
+        self.make_cookbooks_available()
         resolver = RecipeResolver(self.cached_cookbooks)
 
-        for dependency in self.project.deps:
-            # If the declaration holds explicitly an identity, no identity to settle
-            if not dependency.is_declared_by_identity():
-                continue
-
+        for dependency in declared:
             identity = dependency.declared_identity()
 
             # Quietly, since the line below names the source, and the
@@ -259,105 +305,500 @@ class Context:
             )
 
     def resolve_dependencies(self):
-        deps_cache_file_json = self.make_build_path("dependencies.json")
-        global_dependencies_configuration = (
-            self.get_global_dependencies_configuration_file()
-        )
+        """
+        Settle every dependency on a version, and record what they settled on.
 
-        deps_cache_file_json_build = None
-        if self.context.options.resolved_dependencies_directory:
-            deps_cache_file_json_build = os.path.join(
-                self.context.options.resolved_dependencies_directory,
-                "dependencies.json",
+        `--only-update-dependencies-regex` prevents changes on matching dependencies.
+
+        Found dependencies in the lock handed by the parent are reused.
+        """
+        Logs.info("Resolving versions of required dependencies")
+
+        # Settle what the dependencies hold by using the overrides and the cookbooks
+
+        self.settle_declarations()
+
+        # Load resolutions from the project lock and parent lock
+
+        kept = self.load_kept_resolutions()
+        known = self.load_known_resolutions()
+
+        # Clean up any previous lock
+
+        self.forget_lock()
+        if os.path.exists(self.get_pending_lock_path()):
+            print("Cleaning up " + self.get_pending_lock_path())
+            os.remove(self.get_pending_lock_path())
+
+        # Update the project dependencies
+
+        for dependency in self.project.deps:
+            # Two dependencies asking for one source at one version share one resolution.
+            key = self.make_requested_build_for(dependency).resolution_key
+            resolved = kept.get(key, known.get(key))
+            self.settle_dependency(dependency, resolved, allow_resolve=True)
+
+        # Write the lock
+
+        self.lock = Lock()
+        self.overrides_record = overrides_record.OverridesRecord()
+        for dependency in self.list_declared_dependencies():
+            self.lock.add(self.make_lock_entry(dependency))
+        self.lock.dependencies = tuple(entry.id for entry in self.lock.entries.values())
+        self.write_pending_lock()
+
+    def settle_declarations(self):
+        """
+        Settle every declaration from what it asks, before a lock is paired with it.
+
+        An override rewrites a request, therefore it is applied before an identity
+        is settled.
+        """
+        overrides_configuration = self.load_overrides_configuration()
+        if overrides_configuration:
+            self.overrides_changes = overrides.apply_overrides(
+                overrides_configuration, self.project.deps
             )
 
-        cached_dependencies_to_keep = self.load_cached_dependencies_to_keep()
-
-        # After the entries above, whose locators are read from the file, and
-        # before anything keys on a live dependency's.
         self.settle_dependency_identities()
 
-        if not self.context.options.keep_resolved_dependencies:
-            if os.path.exists(deps_cache_file_json):
-                print("Cleaning up " + str(deps_cache_file_json))
-                os.remove(deps_cache_file_json)
+    def get_asked_path(self, name=""):
+        """Get the path of the record of what this build was asked, `golem/asked/`."""
+        return self.make_golem_path(os.path.join("asked", name))
 
-            if deps_cache_file_json_build is not None and os.path.exists(
-                deps_cache_file_json_build
-            ):
-                print("Cleaning up " + str(deps_cache_file_json_build))
-                os.remove(deps_cache_file_json_build)
+    def get_lock_path(self):
+        """
+        Get the lock this project reads and writes.
 
-            if (
-                os.path.exists(global_dependencies_configuration)
-                and not self.context.options.global_dependencies_configuration
-            ):
-                print("Cleaning up {}".format(global_dependencies_configuration))
-                os.remove(global_dependencies_configuration)
+        The lock sits in the project directory, unless this project is itself a
+        dependency, in which case it is held in the build directory.
+        """
+        if self.is_root_project():
+            return os.path.join(self.get_project_dir(), lockfile.LOCK_FILENAME)
+        return self.get_asked_path(lockfile.LOCK_FILENAME)
 
-        self.resolved_dependencies_path = None
+    def get_pending_lock_path(self):
+        """
+        Get the path of the lock under work, while resolving dependencies.
+        """
+        return self.get_asked_path(lockfile.LOCK_FILENAME + ".pending")
 
-        self.load_resolved_dependencies()
+    def get_overrides_record_path(self):
+        """
+        Get the path of the overrides record.
+        """
+        return self.get_asked_path(overrides_record.OVERRIDES_RECORD_FILENAME)
 
-        if self.resolved_dependencies_path is None:
-            save_path = deps_cache_file_json
-            if self.context.options.resolved_dependencies_directory:
-                helpers.make_directory(
-                    self.context.options.resolved_dependencies_directory
-                )
-                save_path = os.path.join(
-                    self.context.options.resolved_dependencies_directory,
-                    "dependencies.json",
-                )
-
-            Logs.info("Resolving versions of required dependencies")
-            self.project.resolve(
-                global_config_file=global_dependencies_configuration,
-                dependencies_to_keep=cached_dependencies_to_keep,
+    def get_overrides_record(self):
+        """
+        Get what the overrides changed, for every dependency below this project.
+        """
+        if self.overrides_record is None:
+            self.overrides_record = overrides_record.OverridesRecord.read(
+                self.get_overrides_record_path()
             )
+        return self.overrides_record
 
-            # Written once resolve_recursively has fetched every dependency,
-            # since which recipe served one is only known from its source.
-            self.dependencies_save_path = save_path
-            self.resolved_dependencies_path = save_path
+    def read_lock_file(self):
+        """
+        Read the lock file whole.
+
+        Return an empty lock when none is found or when it couldn't be read.
+        """
+        path = self.get_lock_path()
+        if not os.path.isfile(path):
+            return Lockfile()
+        try:
+            return Lockfile.read(path)
+        except ValueError as error:
+            Logs.warn("Replacing {}: {}".format(path, error))
+            return Lockfile()
+
+    def read_lock_for_this_context(self):
+        """
+        Read the one lock this project holds that matches the current context.
+
+        Return None when no lock could be found.
+        """
+        if not os.path.isfile(self.get_lock_path()):
+            return None
+        return Lockfile.read(self.get_lock_path()).lock_for(self.make_lock_context())
+
+    def get_resolve_directory(self):
+        """
+        Get the directory where the resolve step does its work.
+
+        The root project of a resolve walk holds it in its build directory, and the
+        dependencies use the same.
+        """
+        return advertisement_store.directory_in_use() or self.make_golem_path(
+            advertisement_store.DIRECTORY_NAME
+        )
+
+    def make_lock_context(self):
+        """
+        Make the context that identifies the conditions a lock currently works under.
+
+        It aggregates the values every `when(...)` is evaluated against, as a lock's
+        `resolved_for` records them.
+        """
+        return condition.make_context_values(self)
+
+    def list_fields_in_conditions(self):
+        """
+        List the context fields the `when(...)` of this project name.
+        """
+        named = set()
+
+        def visit(configuration):
+            for when_config in configuration.when_configs:
+                for name in condition.CONTEXT_FIELDS:
+                    if getattr(when_config, name):
+                        named.add(name)
+                visit(when_config)
+
+        for held in (
+            list(self.project.definitions)
+            + list(self.project.exports)
+            + list(self.project.deps)
+        ):
+            visit(held)
+        return sorted(named)
+
+    def make_requested_build_for(self, dep):
+        """
+        Make the build request of a dependency, from what its declaration requires
+        combined with what this project asks.
+
+        This constitutes the request found in lock entries.
+
+        Overrides are already applied. What changed is recorded in the override record
+        next to the lockfile.
+        """
+        return RequestedBuild(
+            location=dep.requested_location(),
+            version_regex=dep.version_regex,
+            link=self.link(dep),
+            runtime_link=self.runtime_link(dep),
+            runtime_variant=self.runtime_variant(dep),
+            variant=self.variant(dep),
+        )
+
+    def make_dependency_effective(self, dependency):
+        """
+        Make a dependency with the effective values of what's asked for its build.
+
+        This takes into account both what the declaration requires and what the project
+        asks.
+
+        It writes one value per `condition.ASKED_FIELDS`, so the two evolve together.
+        """
+        effective = copy.deepcopy(dependency)
+        for name, value in condition.make_asked_values(self, dependency).items():
+            setattr(effective, name, [value])
+        return effective
+
+    def list_declared_dependencies(self):
+        """
+        List the dependencies this project declares.
+        """
+        return [dep for dep in self.project.deps if not dep.dynamically_added]
+
+    def make_cookbooks_available(self):
+        """
+        Make the cookbooks available for a lookup.
+
+        Only fetched by a resolve, otherwise, read out of the cache.
+
+        The built-in default cookbook is part of the setting definition, so an unset
+        setting still yields a cookbook to search.
+        """
+        if self.cached_cookbooks:
+            return
+        manager = get_cookbook_manager(self.cache_configuration)
+        fetch = self.deps_resolve and not self.context.options.no_cookbooks_fetch
+        cookbooks = [
+            manager.get_cookbook(source)
+            for source in self.get_settings().get("GOLEM_COOKBOOKS_LOCATIONS")
+        ]
+        self.cached_cookbooks = manager.make_available_all(cookbooks, fetch=fetch)
+
+    def settle_dependency(
+        self, dependency, resolution, allow_resolve=False, report=Logs.debug
+    ):
+        """
+        Settle the dependency on the given resolution, and report.
+
+        When no resolution, `allow_resolve` asks Git for a version instead.
+        """
+        if resolution is not None:
+            dependency.resolved = dependency.resolved.adopt(resolution)
+        elif allow_resolve:
+            Logs.debug(
+                "Querying Git for {} at {}".format(
+                    dependency.version, dependency.resolved.locator
+                )
+            )
+            dependency.resolve()
+        else:
+            Logs.info("{}: not in the lock".format(dependency.get_display_name()))
+            return
+
+        dependency.report_resolution(report)
+
+    def load_kept_resolutions(self):
+        """
+        Load the resolutions this project's previous lock holds.
+
+        Keyed by resolution key.
+
+        The requests matching `--only-update-dependencies-regex` are left alone.
+        """
+        if not self.get_only_update_dependencies_regex():
+            return {}
+
+        held = self.read_lock_for_this_context()
+        if held is None:
+            return {}
+
+        pattern = re.compile(self.get_only_update_dependencies_regex())
+        return {
+            entry.request.resolution_key: entry.resolved
+            for entry in held.entries.values()
+            if not pattern.match(entry.request.location)
+        }
+
+    def load_known_resolutions(self):
+        """
+        Load the resolutions the calling project already settled for the lock.
+
+        Keyed by resolution key.
+        """
+        if not self.context.options.lock:
+            return {}
+        handed = Lockfile.read(self.context.options.lock)
+        known = {}
+        for held in handed.locks:
+            for entry in held.entries.values():
+                known.setdefault(entry.request.resolution_key, entry.resolved)
+        return known
+
+    def forget_lock(self):
+        """
+        Drop what this context resolved to before resolving it again.
+
+        A successful resolve always leaves a lock a given context, even if empty. No
+        lock means no successful resolve for the given context.
+
+        If there is no lock left in the lock file, the file is removed.
+        """
+        held = self.read_lock_file()
+        kept = len(held.locks)
+        if not kept:
+            return
+
+        held.forget(self.make_lock_context())
+        if len(held.locks) == kept:
+            return
+
+        print("Cleaning up " + self.get_lock_path())
+        if held.locks:
+            held.write(self.get_lock_path())
+        elif os.path.exists(self.get_lock_path()):
+            os.remove(self.get_lock_path())
+
+    def make_lock_entry(self, dependency, dependencies=(), conditioned_on=()):
+        return LockEntry(
+            request=self.make_requested_build_for(dependency),
+            resolved=replace(
+                BuildResolution.from_dependency_resolution(dependency.resolved),
+                conditioned_on=tuple(conditioned_on),
+            ),
+            dependencies=tuple(dependencies),
+        )
+
+    def write_pending_lock(self):
+        """
+        Write the lock as the walk has it so far.
+
+        The resolve walk isn't finished yet.
+        """
+        Lockfile(locks=[self.lock]).write(self.get_pending_lock_path())
+
+    def get_dependency_asked_path(self, dep, name=""):
+        """
+        Get where a dependency's own resolve wrote what is asked.
+
+        E.g. lockfile, overrides record, etc.
+        """
+        return os.path.join(
+            self.get_resolve_directory(),
+            self.make_requested_build_for(dep).id,
+            "golem",
+            "asked",
+            name,
+        )
+
+    def get_dependency_lock_path(self, dep):
+        """Get where a dependency's own resolve wrote its lock."""
+        return self.get_dependency_asked_path(dep, lockfile.LOCK_FILENAME)
+
+    def merge_dependency_lock(self, dep):
+        """
+        Fold what a dependency's resolve produced into this project's lock.
+        """
+        # Read the dependency's lock.
+
+        path = self.get_dependency_lock_path(dep)
+        if not os.path.isfile(path):
+            raise RuntimeError(
+                "{} resolved and left no lock at {}".format(
+                    dep.get_display_name(), path
+                )
+            )
+        handed = Lockfile.read(path)
+        dependency_lock = handed.locks[0]
+
+        # Merge the dependency's dependencies in the project's lock.
+
+        self.lock.merge(dependency_lock)
+
+        # Fold what the overrides changed below.
+
+        self.get_overrides_record().merge(
+            overrides_record.OverridesRecord.read(
+                self.get_dependency_asked_path(
+                    dep, overrides_record.OVERRIDES_RECORD_FILENAME
+                )
+            )
+        )
+
+        # Add the dependency itself to the lock.
+
+        self.lock.add(
+            self.make_lock_entry(
+                dep,
+                dependencies=dependency_lock.dependencies,
+                conditioned_on=sorted(dependency_lock.resolved_for.keys()),
+            )
+        )
+
+        # Save the pending lock
+
+        self.write_pending_lock()
 
     def save_resolved_dependencies(self):
         """
-        Write the lock, and the recipes into the shared cache.
+        Write the lock matching this context, once the recursive resolve is over.
 
-        Called once the recursive resolve is over. The lock asserts that the
-        resolution succeeded, therefore a resolve that failed leaves none.
+        The lock joins the locks of the contexts resolved before it in the lock file.
+
+        The previous lock this context claimed in the lock file is supposed to have
+        been dropped to leave no lock in case the resolve failed.
+
+        A lock in the lock file asserts that the resolution succeeded for a given
+        context. Therefore a resolve that failed leaves none of its own.
         """
-        if self.dependencies_save_path is None:
+        if self.lock is None:
             return
 
-        self.save_dependencies_json(self.dependencies_save_path)
-        self.project.record_recipes(self.get_global_dependencies_configuration_file())
+        # Create the current context for the lock.
 
-    def get_global_dependencies_configuration_file(self):
-        global_dependencies_configuration = self.make_build_path(
-            "all_dependencies.json"
-        )
-        if self.context.options.global_dependencies_configuration:
-            global_dependencies_configuration = (
-                self.context.options.global_dependencies_configuration
+        context = self.make_lock_context()
+
+        # Record the effective conditions met for the current lock, given the context.
+
+        self.lock.settle_resolved_for(context, self.list_fields_in_conditions())
+
+        # Compute the "built" field of each entry, where the build will sit in cache.
+
+        self.lock.settle_built_entries(context)
+
+        # Update the project's lock file with our lock.
+
+        held = self.read_lock_file()
+        held.record(self.lock, context)
+        held.write(self.get_lock_path())
+
+        # Remove any pending lock for this context.
+
+        if os.path.exists(self.get_pending_lock_path()):
+            os.remove(self.get_pending_lock_path())
+
+        # Record what the overrides changed.
+
+        self.settle_overrides_record()
+        self.get_overrides_record().write(self.get_overrides_record_path())
+
+        Logs.info("Saving resolved dependencies " + self.get_lock_path())
+
+    def settle_overrides_record(self):
+        """
+        Record what the overrides changed about this project's own dependencies.
+        """
+        for dependency, changed in self.overrides_changes:
+            entry_id = self.make_requested_build_for(dependency).id
+            entry = self.lock.entries.get(entry_id)
+            resolved = entry.resolved if entry else dependency.resolved
+            self.get_overrides_record().add(
+                overrides_record.OverrideEffect(
+                    id=entry_id,
+                    identity=str(resolved.identity or ""),
+                    changed=overrides_record.make_changed(changed),
+                )
             )
-        return global_dependencies_configuration
 
-    def load_dependencies_json(self, path):
-        cache = None
-        with open(path, "r") as fp:
-            cache = json.load(fp)
-        self.project.deps_load_json(cache)
+    def write_asked_record(self, dep, build_location):
+        """
+        Write under a dependency's build directory what it is asked.
 
-    def save_dependencies_json(self, path):
-        Logs.info("Saving resolved dependencies " + str(path))
-        cache = self.project.deps_resolve_json()
-        with open(path, "w") as fp:
-            json.dump(cache, fp, indent=4)
+        The build and build profile manifests are written last, the build's before the
+        build profile's, so a build profile is never stamped older than what it holds.
+        """
+        entry_id = self.make_requested_build_for(dep).id
+        asked = os.path.join(build_location, "golem", "asked")
+        helpers.make_directory(asked)
+        below = self.lock.subtree(entry_id, condition.make_context_values(self))
+        Lockfile(locks=[below]).write(os.path.join(asked, lockfile.LOCK_FILENAME))
+        self.get_overrides_record().narrow(below.entries.keys()).write(
+            os.path.join(asked, overrides_record.OVERRIDES_RECORD_FILENAME)
+        )
+
+        build_manifest.BuildManifest.create(self.lock.entries[entry_id]).write_to_root(
+            build_location
+        )
+        self.write_build_profile_manifest(dep)
+
+    def write_build_profile_manifest(self, dep):
+        """
+        Write what the builds under a dependency's build profile are configured for.
+
+        Whoever first needs the directory writes it.
+        """
+        build_profile_location = self.get_dep_build_profile_location(dep)
+        if (
+            build_manifest.BuildProfileManifest.read_from_root(build_profile_location)
+            is not None
+        ):
+            return
+
+        build_manifest.BuildProfileManifest.create(
+            self.make_build_profile(dep)
+        ).write_to_root(build_profile_location)
 
     def get_project_dir(self):
         return self.context.options.project_dir
+
+    def get_origin_dir(self):
+        """
+        Get the directory the relative paths found in declarations of this project
+        depend on.
+        """
+        if self.project is None:
+            return directory_origin_record.get_original_directory(
+                self.get_project_dir()
+            )
+        return self.project.origin_dir
 
     def load_overrides_configuration(self):
         if not self.resolved_overrides:
@@ -687,15 +1128,17 @@ class Context:
         """The architecture that was asked for, or '' when none was."""
         return target_resolver.arch_request(self.context.options)
 
-    def target(self):
+    def target_platform(self):
         """
-        What this build is for. Only available once a compiler has answered.
+        What this build is for.
 
-        The alternative is to fall back to the request or the host, and both
-        are provisional values that would flow into a build slug and an
-        advertisement and be wrong there, silently.
+        Available once a compiler is resolved, or from the perspective of a
+        dependency's resolve where the values are provided by the consumer.
+
+        Falling back to the request or the host would be wrong and poison silently the
+        cache build profile.
         """
-        resolved = getattr(self.context.options, "resolved_arch", None)
+        resolved = self.context.options.resolved_arch
         if not resolved:
             raise RuntimeError(
                 "The target architecture is not resolved yet. It is settled "
@@ -706,7 +1149,7 @@ class Context:
         return TargetPlatform(osystem=target_platform.host_osystem(), arch=resolved)
 
     def osname(self):
-        return self.target().osystem
+        return self.target_platform().osystem
 
     def compiler(self):
         return self.context.env.CXX_NAME + "-" + ".".join(self.context.env.CC_VERSION)
@@ -836,10 +1279,10 @@ class Context:
         return platform.machine()
 
     def get_arch(self):
-        return self.target().arch
+        return self.target_platform().arch
 
     def arch_capability(self):
-        return self.target().capability
+        return self.target_platform().capability
 
     def selecting_capability(self):
         """
@@ -944,7 +1387,7 @@ class Context:
 
     def get_arch_for_linux(self, arch=None):
         capability = (
-            self.target().capability
+            self.target_platform().capability
             if arch is None
             else target_platform.arch_capability(arch)
         )
@@ -1032,6 +1475,22 @@ class Context:
             default=None,  # unset observes; see resolve_target_arch
             help="Target Architecture",
         )
+        # Configure settles it from the compiler and persists it.
+        # A parent passes what its configure found so a child's resolve use it.
+        context.add_option(
+            "--resolved-compiler",
+            action="store",
+            default=None,
+            help="Compiler the parent build was configured with, as <name>-<version>",
+        )
+        # Configure settles it from the compiler and persists it.
+        # A parent passes what its configure found so a child's resolve use it.
+        context.add_option(
+            "--resolved-arch",
+            action="store",
+            default=None,
+            help="Architecture settled at configure, passed down to a dependency",
+        )
 
         context.add_option(
             "--major", action="store_true", default=False, help="Release major version"
@@ -1043,7 +1502,12 @@ class Context:
             "--patch", action="store_true", default=False, help="Release patch version"
         )
 
-        context.add_option("--export", action="store", default="", help="Export folder")
+        context.add_option(
+            "--export",
+            action="store_true",
+            default=False,
+            help="Export what this build produces, into the build directory",
+        )
         context.add_option(
             "--packages", action="store", default="", help="Packages to process"
         )
@@ -1081,25 +1545,13 @@ class Context:
                 "--nounicode", action="store_true", default=True, help="Unicode Support"
             )
 
+        # A parent hands its lock down, pending, for a child's resolve to adopt
+        # what the tree above it already settled rather than ask Git again.
         context.add_option(
-            "--keep-resolved-dependencies",
-            action="store_true",
-            default=False,
-            help="Keep resolved dependencies when set",
-        )
-
-        context.add_option(
-            "--resolved-dependencies-directory",
+            "--lock",
             action="store",
             default="",
-            help="Resolved dependencies directory path",
-        )
-
-        context.add_option(
-            "--global-dependencies-configuration",
-            action="store",
-            default="",
-            help="Configuration file of all required dependencies for the build",
+            help="Lock of the parent build",
         )
 
         context.add_option(
@@ -1163,7 +1615,8 @@ class Context:
             "--only-update-dependencies-regex",
             action="store",
             default="",
-            help="Select only dependencies with an URL matching the regex to resolve new versions",
+            help="Resolve new versions only for dependencies whose location, "
+            "kind written, matches the regex",
         )
 
         context.add_option(
@@ -1416,16 +1869,115 @@ class Context:
 
         return flags
 
-    def environment(self, resolve_dependencies=False):
+    def is_build_context(self):
+        """
+        Whether the waf context is a build context.
 
-        # load all environment variables
+        Loads its own envs.
+        """
+        return hasattr(self.context, "load_envs")
+
+    def has_a_toolchain_from_its_parent(self):
+        """
+        Whether a parent build handed the toolchain settled above it.
+
+        The root project's configure settled it and every build between relays them at
+        resolve time. A later configure before build time must agree with it.
+        """
+        return (
+            resolved_toolchain.ResolvedToolchain.from_options(self.context.options)
+            is not None
+        )
+
+    def is_root_project(self):
+        """
+        Whether this is the project the user runs golem on, rather than a dependency.
+        """
+        return not self.has_a_toolchain_from_its_parent()
+
+    def get_configured_environment_path(self):
+        """
+        Get the path `golem configure` wrote the env to.
+        """
+        return os.path.join(
+            self.get_build_path(), Build.CACHE_DIR, "main" + Build.CACHE_SUFFIX
+        )
+
+    def is_configured(self):
+        return os.path.isfile(self.get_configured_environment_path())
+
+    def get_phase(self):
+        """
+        Get the phase this invocation stands at.
+        """
+        # Note that a dependency's resolve (not a root project, not under a build
+        # context) doesn't need to go through the configure phase. Because it relies on
+        # what the parent project handed down instead.
+
+        needs_a_configure = self.is_build_context() or self.is_root_project()
+        if needs_a_configure and not self.is_configured():
+            return Phase.CONFIGURE
+        if not self.is_build_context():
+            return Phase.RESOLVE
+        return Phase.BUILD
+
+    def load_environment_through_waf(self):
+        """
+        Load the env `golem configure` wrote.
+        """
         self.context.load_envs()
+        return self.context.all_envs["main"]
 
-        _ = self.restore_options_env(self.context.all_envs["main"])
-        self.context.env = self.context.all_envs["main"].derive()
+    def load_environment_from_file(self):
+        """
+        Load the env `golem configure` wrote, but without the Waf function for it.
+        """
+        configured = ConfigSet()
+        configured.load(self.get_configured_environment_path())
+        return configured
+
+    def restore_configured_environment(self, configured):
+        """
+        Restore the env `golem configure` wrote.
+        """
+        _ = self.restore_options_env(configured)
+        self.context.env = configured.derive()
 
         # Restore options
         self.restore_options()
+
+    def restore_resolved_environment(self):
+        """
+        Restore the resolved environment the parent handed down.
+
+        This allows a dependency to be resolved with the same toolchain the parent
+        project settled.
+        """
+        options = self.context.options
+        told = resolved_toolchain.ResolvedToolchain.from_options(options)
+        self.context.env = told.environment()
+        options.resolved_arch = told.arch
+
+    def environment(self, resolve_dependencies=False):
+
+        phase = self.get_phase()
+        if phase is Phase.CONFIGURE:
+            raise RuntimeError(
+                "The project is not configured: run golem configure first"
+            )
+        elif phase is Phase.RESOLVE:
+            if self.is_root_project():
+                # After its own configure, which wrote the c4che it reads.
+                configured = self.load_environment_from_file()
+                self.restore_configured_environment(configured)
+            else:
+                # Before its configure: the toolchain it was handed instead.
+                self.restore_resolved_environment()
+        elif phase is Phase.BUILD:
+            configured = self.load_environment_through_waf()
+            self.restore_configured_environment(configured)
+        else:
+            raise RuntimeError("Unknown phase {}".format(phase))
 
         # init default environment variables
         self.configure_init()
@@ -1449,7 +2001,32 @@ class Context:
 
         manager = get_dependency_manager(self.cache_configuration)
         for dependency in self.project.deps:
-            manager.update_cached_resource(dependency)
+            cached_resource = manager.update_cached_resource(dependency)
+            self.touch_what_a_dependency_uses(dependency, cached_resource)
+
+    def touch_what_a_dependency_uses(self, dep, cached_resource):
+        """
+        Record that this project used a dependency, at every level naming it.
+
+        This touches the build, then the build profile, then the resource, in the
+        same call and in that order. Therefore a resource is never older than the
+        build profile, and a build profile is never older than its builds. A stale
+        at a certain level then means every build under it is stale too.
+
+        A read-only location records nothing.
+        """
+        if cached_resource.is_read_only or self.lock is None:
+            return
+
+        entry = self.lock.entries.get(self.make_requested_build_for(dep).id)
+        if entry is None or not entry.built:
+            return
+
+        build_manifest.BuildManifest.touch(self.get_dep_build_location(dep))
+        build_manifest.BuildProfileManifest.touch(
+            self.get_dep_build_profile_location(dep)
+        )
+        resource_manifest.ResourceManifest.touch(cached_resource.path)
 
     def dep_system(self, context, libs):
         context.env["LIB"] += libs
@@ -1502,51 +2079,51 @@ class Context:
     def get_dep_location(self, dep):
         return self.get_dep_cached_resource(dep).path
 
-    def get_dep_include_location(self, dep, base=None):
-        path = self.get_dep_location(dep) if base is None else base
-        return os.path.join(path, "include")
+    def get_dep_include_location(self, dep):
+        """
+        Get where a dependency's exported headers are.
+
+        It sits under its build directory since generated headers belong to the build.
+        """
+        return os.path.join(self.get_dep_build_location(dep), "include")
 
     def make_dependency_path(self, dependency, path):
         return os.path.join(self.get_dep_location(dependency), path)
 
-    def make_dependency_build_path(self, dependency, path):
-        return self.make_dependency_path(
-            dependency=dependency,
-            path=os.path.join(self.build_path(dep=dependency), path),
+    def get_dep_artifact_location(self, dependency):
+        """
+        Get where a dependency's outputs are.
+
+        It sits under its build directory.
+        """
+        return os.path.join(self.get_dep_build_location(dependency), "bin")
+
+    def get_dep_build_location(self, dep):
+        """
+        Get a dependency's build directory.
+
+        It sits under its lock entry 'built' directory in the cache.
+        """
+        if self.lock is None:
+            raise RuntimeError(
+                "Error: run golem resolve first! No lock names where {} is "
+                "built".format(dep.get_display_name())
+            )
+        entry = self.lock.entries.get(self.make_requested_build_for(dep).id)
+        if entry is None or not entry.built:
+            raise RuntimeError(
+                "Error: run golem resolve first! The lock does not answer {} as "
+                "asked".format(dep.get_display_name())
+            )
+        return os.path.join(self.get_dep_build_profile_location(dep), entry.built)
+
+    def get_dep_build_profile_location(self, dep):
+        """
+        Get where the builds sit for this dependency.
+        """
+        return get_cache_manager(self.cache_configuration).make_build_profile_directory(
+            self.get_dep_location(dep), self.make_build_profile(dep)
         )
-
-    def get_dependency_dependencies_json_path(self, dependency):
-        return self.make_dependency_build_path(
-            dependency=dependency, path="dependencies.json"
-        )
-
-    def load_dependency_dependencies_json(self, dependency):
-        path = self.get_dependency_dependencies_json_path(dependency=dependency)
-        cache = None
-        with open(path, "r") as fp:
-            cache = json.load(fp)
-        return Dependency.load_cache(cache)
-
-    def save_dep_dependencies_json(self, dependency):
-        path = self.get_dependency_dependencies_json_path(dependency=dependency)
-        cache = self.project.deps_resolve_json()
-        with open(path, "w") as fp:
-            json.dump(cache, fp, indent=4)
-
-    def get_dep_artifact_location(self, dependency, base=None):
-        cached_dependencies = self.load_dependency_dependencies_json(
-            dependency=dependency
-        )
-        path = self.get_dep_location(dep=dependency) if base is None else base
-        return os.path.join(
-            path,
-            self.build_path(dep=dependency),
-            self.make_binary_foldername(dependencies=cached_dependencies),
-        )
-
-    def get_dep_build_location(self, dep, base=None):
-        path = self.get_dep_location(dep) if base is None else base
-        return os.path.join(path, self.build_path(dep))
 
     def make_dep_artifact_subpath(self, export, target_name, source_location=None):
         """
@@ -1578,7 +2155,7 @@ class Context:
         return locator.generate_id(source_location) + ".json"
 
     def get_dep_conf_location(self, dep):
-        return os.path.join(self.get_dep_build_location(dep), "conf")
+        return os.path.join(self.get_dep_build_location(dep), EXPORTS_DIRNAME)
 
     def get_dep_artifact_json(self, dep, export, target_name):
         return os.path.join(
@@ -1927,6 +2504,15 @@ class Context:
         return options
 
     def run_dep_command(self, dep, command):
+        """
+        Run golem on a dependency, with its resource root locked throughout.
+        """
+        manager = get_dependency_manager(self.cache_configuration)
+
+        with manager.lock_resource(manager.get_cached_resource(dep)):
+            self.run_dep_invocation(dep, command, manager)
+
+    def run_dep_invocation(self, dep, command, manager):
 
         should_clean_repo = False
         if command == "resolve":
@@ -1943,25 +2529,15 @@ class Context:
                 )
             )
 
-        manager = get_dependency_manager(self.cache_configuration)
-        cached_dep = manager.get_cached_resource(dep)
-        # The command builds into the dependency's cache root, which a read-only
-        # location does not allow -- refuse before running anything.
-        if cached_dep.is_read_only:
-            raise RuntimeError(
-                "Cannot run {} on {} from the read-only cache location {}".format(
-                    command, dep.get_display_name(), cached_dep.cache_root
-                )
-            )
-
-        dep_path = self.get_dep_location(dep)
         repo_path = manager.install(dep, refresh=should_clean_repo).source_path
         self.record_dependency_recipe(dep, repo_path)
-        build_path = self.get_dep_build_location(dep)
 
-        global_dependencies_configuration = (
-            self.get_global_dependencies_configuration_file()
-        )
+        if command == "resolve":
+            build_path = os.path.join(
+                self.get_resolve_directory(), self.make_requested_build_for(dep).id
+            )
+        else:
+            build_path = self.get_dep_build_location(dep)
 
         path_options = [
             "--project-dir={}".format(repo_path),
@@ -1978,22 +2554,19 @@ class Context:
                 "--runtime-link={}".format(self.runtime_link(dep)),
                 "--runtime-variant={}".format(self.runtime_variant(dep)),
                 "--link={}".format(self.link(dep)),
-                # The resolved identity, not the request: this build has already
-                # observed what its compiler produces, so the dependency is told
-                # rather than left to observe independently. It also means a child
-                # whose compiler disagrees fails instead of building something the
-                # parent cannot link.
+                # What the child is asked to build for. Its configure confirms
+                # it against its own compiler, as any request.
                 "--arch={}".format(self.get_arch()),
+                # What this build found, which the child is expected to find too:
+                # its resolve trusts these, its configure checks them.
+                "--resolved-compiler={}".format(self.compiler()),
+                "--resolved-arch={}".format(self.get_arch()),
                 "--variant={}".format(
                     self.context.options.variant if not dep.variant else dep.variant[0]
                 ),
-                "--export={}".format(dep_path),
-                "--resolved-dependencies-directory={}".format(build_path),
+                "--export",
                 "--only-update-dependencies-regex={}".format(
                     self.get_only_update_dependencies_regex()
-                ),
-                "--global-dependencies-configuration={}".format(
-                    global_dependencies_configuration
                 ),
             ]
         )
@@ -2066,9 +2639,17 @@ class Context:
 
         export_options = path_options + []
 
-        helpers.run_task(
-            helpers.make_golem_command("configure") + configure_options, cwd=repo_path
-        )
+        # A resolve runs before the configure and reads no c4che. It reads the
+        # lock, when given, to reuse what has already been settled.
+        if command == "resolve":
+            command_options = configure_options + [
+                "--lock={}".format(self.get_pending_lock_path())
+            ]
+        else:
+            helpers.run_task(
+                helpers.make_golem_command("configure") + configure_options,
+                cwd=repo_path,
+            )
 
         if command == "build":
             helpers.run_task(
@@ -2420,9 +3001,61 @@ class Context:
     def dep_command(self, config, dep, command, enable_env):
         dep.resolve()
 
+        # Only the resolve command resolves. A build's pass over the same
+        # configuration asks "resolve" of a dependency too, and there it means
+        # reading what the resolve left, below.
+        if command == "resolve" and self.deps_resolve:
+            self.resolve_dependency(dep)
+            return
+
         cached_dep = self.get_dep_cached_resource(dep)
 
         # Ensuring ahead of the sub-invocation if something is missing.
+        readiness = self.read_build_readiness(dep, command)
+
+        if readiness.missing and not readiness.needs_building:
+            # Tell the user what's missing.
+            if readiness.missing_from_manifest is not None:
+                self.refuse_what_the_manifest_is_missing(
+                    dep, readiness.manifest, readiness.missing_from_manifest
+                )
+            raise RuntimeError(
+                "Error: run golem resolve first! Can't find {}".format(
+                    readiness.missing
+                )
+            )
+
+        if readiness.needs_building:
+            if readiness.missing_artifacts:
+                Logs.warn(
+                    "Missing artifacts: {} requires {}".format(
+                        dep.get_display_name(), readiness.missing_artifacts
+                    )
+                )
+            if cached_dep.is_read_only:
+                raise RuntimeError(
+                    "Cannot find artifacts {} for {} from the read-only cache location {}".format(
+                        readiness.missing_artifacts,
+                        dep.get_display_name(),
+                        cached_dep.cache_root,
+                    )
+                )
+
+            manager = get_dependency_manager(self.cache_configuration)
+            with manager.lock_resource(cached_dep):
+                # Read again now that the root is locked: another golem may have
+                # built what this one waited for, and then there is nothing to do
+                # but read it.
+                if self.read_build_readiness(dep, command).needs_building:
+                    self.write_asked_record(dep, self.get_dep_build_location(dep))
+                    self.run_dep_command(dep, command)
+
+        self.use_dep(config, dep)
+
+    def read_build_readiness(self, dep, command):
+        """
+        Read how ready a dependency's build directory is for the request at hand.
+        """
         manifest = self.read_dep_export_manifest(dep)
         missing_from_manifest = self.find_what_the_manifest_is_missing(dep, manifest)
 
@@ -2440,17 +3073,7 @@ class Context:
 
         all_json_paths_exists = missing is None
 
-        if missing and not self.deps_resolve:
-            # Tell the user what's missing.
-            if missing_from_manifest is not None:
-                self.refuse_what_the_manifest_is_missing(
-                    dep, manifest, missing_from_manifest
-                )
-            raise RuntimeError(
-                "Error: run golem resolve first! Can't find {}".format(missing)
-            )
-
-        are_headers_available = os.path.exists(self.get_dep_include_location(dep=dep))
+        are_headers_available = os.path.exists(self.get_dep_include_location(dep))
 
         missing_artifacts = []
         are_artifacts_availables = True
@@ -2467,36 +3090,27 @@ class Context:
         if dep.is_non_git_directory():
             are_artifacts_availables = False
 
+        return BuildReadiness(
+            manifest=manifest,
+            missing_from_manifest=missing_from_manifest,
+            missing=missing,
+            missing_artifacts=missing_artifacts,
+            needs_building=command == "build"
+            and (not are_headers_available or not are_artifacts_availables),
+        )
+
+    def resolve_dependency(self, dep):
+        """
+        Run a dependency's resolve, and fold its lock into this project's lock.
+
+        Cache invocations to only run once per distince ask.
+        """
         invocation = Context.make_dep_invocation_key(dep)
-
-        is_resolving = (
-            command == "resolve"
-            and invocation not in self.deps_to_resolve
-            and self.deps_resolve
-        )
-        is_building = command == "build" and (
-            not are_headers_available or not are_artifacts_availables
-        )
-
-        should_run_command = is_resolving or is_building
-
-        if should_run_command:
-            if missing_artifacts:
-                Logs.warn(
-                    "Missing artifacts: {} requires {}".format(
-                        dep.get_display_name(), missing_artifacts
-                    )
-                )
-            if cached_dep.is_read_only:
-                raise RuntimeError(
-                    "Cannot find artifacts {} for {} from the read-only cache location {}".format(
-                        missing_artifacts, dep.get_display_name(), cached_dep.cache_root
-                    )
-                )
-            self.run_dep_command(dep, command)
-            self.deps_to_resolve.append(invocation)
-
-        self.use_dep(config, dep)
+        if invocation in self.deps_to_resolve:
+            return
+        self.run_dep_command(dep, "resolve")
+        self.deps_to_resolve.append(invocation)
+        self.merge_dependency_lock(dep)
 
     def export_dependency(self, config, dep):
         self.dep_command(config, dep, "export", True)
@@ -2513,41 +3127,9 @@ class Context:
     def make_build_path(self, path):
         return os.path.realpath(os.path.join(self.get_build_path(), path))
 
-    def make_dependencies_slug(self, dependencies):
-        string = ""
-        for dependency in dependencies:
-            string += json.dumps(
-                Dependency.serialize_to_json(dependency), sort_keys=True
-            )
-        return safe_part.digest(string)
-
-    def make_binary_foldername(self, dependencies=None):
-        foldername = "bin"
-
-        if dependencies is not None:
-            return (
-                foldername
-                + "-"
-                + self.make_dependencies_slug(dependencies=dependencies)
-            )
-
-        if self.context.options.export:
-            return (
-                foldername
-                + "-"
-                + self.make_dependencies_slug(dependencies=self.project.deps)
-            )
-
-        # NOTE: 'conf' and 'bin-HASH' can conflict with use of overrides
-        # configurations which bypass "default" dependencies
-        # resolution process using versions declared in project file
-        # TODO: Find a solution to tamper the conflict of overrides
-        # configuration with "default" caching process of dependencies
-
-        return foldername
-
     def make_target_out(self):
-        return os.path.join("..", "..", self.make_binary_foldername())
+        # `bin/` under the build directory
+        return os.path.join("..", "..", "bin")
 
     def make_out_path(self):
         return self.make_build_path(self.make_target_out())
@@ -2571,7 +3153,7 @@ class Context:
         # are already spared. `deps_to_resolve` holds the invocation key, so the
         # sub-invocation runs once, and a build finds the headers and the artifacts in
         # place and skips.
-        # 
+        #
         # What repeats is the checking. Not worth deduping for now.
         deps_linked = []
         deps_count = 0
@@ -3878,18 +4460,6 @@ class Context:
         self.built_tasks = []
         tasks_and_targets = self.get_tasks_and_targets_to_process()
 
-        if self.context.options.export:
-            # Iterate over exported tasks to preload all the required
-            # dependencies and help constructing the correct slug for the
-            # binary folder name
-            tasks_and_targets_bis = self.get_tasks_and_targets_to_process(
-                available_tasks=self.project.exports
-            )
-            for task, targets_to_process in tasks_and_targets_bis:
-                _, _ = self.iterate_over_task(
-                    task=task, targets_to_process=targets_to_process
-                )
-
         for task, targets_to_process in tasks_and_targets:
             if task.header_only:
                 continue
@@ -4398,15 +4968,7 @@ class Context:
         if not recipe_id and not self.deps_resolve:
             return
 
-        # The built-in default (the GolemCpp cookbook) is part of the setting
-        # definition, so an unset setting still yields a cookbook to search.
-        manager = get_cookbook_manager(self.cache_configuration)
-        fetch = self.deps_resolve and not self.context.options.no_cookbooks_fetch
-        cookbooks = [
-            manager.get_cookbook(source)
-            for source in self.get_settings().get("GOLEM_COOKBOOKS_LOCATIONS")
-        ]
-        self.cached_cookbooks = manager.make_available_all(cookbooks, fetch=fetch)
+        self.make_cookbooks_available()
 
         if not recipe_id:
             return
@@ -4434,14 +4996,10 @@ class Context:
         except Exception:
             pass
         if self.repository == "":
-            repository_origin = os.path.join(
-                self.get_project_dir(), directory_fetcher.ORIGIN_FILENAME
-            )
-            if os.path.exists(repository_origin):
-                with open(repository_origin, "r", encoding="utf-8") as f:
-                    for line in f.readlines():
-                        self.repository = line
-                        break
+            # No remote answered, but a copied project still records where it came from.
+            record = DirectoryOriginRecord.read(self.get_project_dir())
+            if record is not None:
+                self.repository = str(record.locator)
         return self.repository
 
     def msvc_vcvars_cmd(self):
@@ -4562,6 +5120,27 @@ class Context:
         ):
             self.context.options.cppfront_include = cppfront_cache_info.include_path
 
+    def refuse_a_toolchain_disagreeing_with_the_parent(self, found, told):
+        """
+        A parent passes the compiler and the arch its configure found. The current
+        configure (child) must agree or this build stops here.
+
+        The root has no parent: nothing told, and this is never reached.
+        """
+        disagreements = found.disagreements(told)
+        if not disagreements:
+            return
+        raise RuntimeError(
+            "The toolchain configuring {} is not the one the parent build was "
+            "configured with: {}".format(
+                self.get_project_dir(),
+                "; ".join(
+                    "{} is {} here, {} for the parent".format(name, found, told)
+                    for name, found, told in disagreements
+                ),
+            )
+        )
+
     def configure(self):
 
         self.cache_configuration = self.make_cache_configuration()
@@ -4579,9 +5158,16 @@ class Context:
         if self.is_windows():
             self.context.env.MSVC_TARGETS = self.msvc_target_preference()
         self.context.load(["compiler_c", "compiler_cxx"])
+        # What the parent found, read before the probe below settles this.
+        told = resolved_toolchain.ResolvedToolchain.from_options(self.context.options)
         self.context.options.resolved_arch = target_resolver.TargetResolver(
             self.context, msvc=self.is_msvc_like()
         ).resolve()
+        if told is not None:
+            found = resolved_toolchain.ResolvedToolchain.from_configure(
+                self.context.env, self.context.options.resolved_arch
+            )
+            self.refuse_a_toolchain_disagreeing_with_the_parent(found, told)
 
         tasks_and_targets = self.get_tasks_and_targets_to_process()
 
@@ -4637,20 +5223,21 @@ class Context:
         if self.context.options.force_version:
             self.version.force_version(self.context.options.force_version)
 
-    def build_path(self, dep=None):
-        return str(
-            build_slug.BuildSlug(
-                osystem=self.osname(),
-                arch=self.get_arch(),
-                # CXX_NAME with CC_VERSION reads mismatched
-                # and is not: waf's C++ tools write
-                # CC_VERSION too, and compiler_cxx loads last.
-                compiler=self.compiler(),
-                runtime_link=self.runtime_link(dep),
-                runtime_variant=self.runtime_variant(dep),
-                link=self.link(dep),
-                variant=self.variant(dep),
-            )
+    def make_build_profile(self, dep=None):
+        """
+        Make what a build is configured for, as one value.
+        """
+        return build_profile.BuildProfile(
+            osystem=self.osname(),
+            arch=self.get_arch(),
+            # CXX_NAME with CC_VERSION reads mismatched
+            # and is not: waf's C++ tools write
+            # CC_VERSION too, and compiler_cxx loads last.
+            compiler=self.compiler(),
+            runtime_link=self.runtime_link(dep),
+            runtime_variant=self.runtime_variant(dep),
+            link=self.link(dep),
+            variant=self.variant(dep),
         )
 
     def gather_dependency_references(self):
@@ -4674,18 +5261,18 @@ class Context:
         for reference in dependency_reference.find_references_to_imply(
             self.gather_dependency_references(),
             self.project.deps,
-            self.get_project_dir(),
+            self.get_origin_dir(),
         ):
             implied = Dependency(location=reference.text)
             implied.implicit = True
-            implied.update_source(self.get_project_dir(), identity_allowed=True)
+            implied.update_source(self.get_origin_dir(), identity_allowed=True)
 
             self.project.deps.append(implied)
 
     def find_dependency(self, reference):
         """The dependency a `deps=` entry names, None where the project holds none."""
         return dependency_reference.find_dependency_referred_to(
-            reference, self.project.deps, self.get_project_dir()
+            reference, self.project.deps, self.get_origin_dir()
         )
 
     def find_dependency_includes(self, reference):
@@ -4908,10 +5495,7 @@ class Context:
                     export, exporting=True
                 )
 
-                outpath = self.context.options.export
-
-                if not outpath:
-                    outpath = self.make_output_path("export")
+                outpath = self.get_output_path()
 
                 if not os.path.exists(outpath):
                     os.makedirs(outpath)
@@ -4928,6 +5512,9 @@ class Context:
                         outpath_include,
                         dirs_exist_ok=True,
                     )
+
+        if self.context.options.export:
+            self.write_exports()
 
     def merge_local_dependent_used_target_configs(self, config, exporting=False):
         for use_name in config.use:
@@ -5189,9 +5776,14 @@ class Context:
             config.merge(context=self, configs=[export_task_config])
 
     def make_outpath(self):
+        """
+        Get where this build exports. (e.g. include/, bin/, etc.)
+
+        Which is its own build directory.
+        """
         if not self.context.options.export:
             return ""
-        outpath = self.context.options.export
+        outpath = self.get_output_path()
         if not os.path.exists(outpath):
             os.makedirs(outpath)
         return outpath
@@ -5206,10 +5798,14 @@ class Context:
         return outpath_lib
 
     def make_outpath_conf(self):
+        """
+        Get where the export writes what it exports.
+
+        Which is `exports.pending/`, then renamed `exports/`.
+        """
         if not self.context.options.export:
             return ""
-        outpath = self.context.options.export
-        outpath_conf = os.path.join(outpath, self.build_path(), "conf")
+        outpath_conf = self.make_output_path(PENDING_EXPORTS_DIRNAME)
         if not os.path.exists(outpath_conf):
             os.makedirs(outpath_conf)
         return outpath_conf
@@ -5663,30 +6259,6 @@ class Context:
             out_path=new_out_path,
         )
 
-    def cleanup_old_build_files(self, config):
-        if not self.context.options.export:
-            return
-
-        export_path = self.make_outpath()
-        export_path_build = self.get_dep_build_location(dep=None, base=export_path)
-
-        export_path_lib = self.make_outpath_lib()
-        dirs_to_remove = []
-        for dirpath, dirnames, _ in os.walk(export_path_build):
-            for dirname in dirnames:
-                if not dirname.startswith("bin"):
-                    continue
-                path = os.path.join(dirpath, dirname)
-                path = os.path.realpath(path)
-                export_path_lib = os.path.realpath(export_path_lib)
-                export_path_lib_basename = os.path.basename(export_path_lib)
-                if not dirname.startswith(export_path_lib_basename):
-                    dirs_to_remove.append(path)
-            break
-        for path in dirs_to_remove:
-            print("Remove {}".format(path))
-            helpers.remove_tree(path)
-
     def write_config_file(self, task, config, target):
         export_path = self.make_outpath()
         export_path_lib = self.make_outpath_lib()
@@ -5728,25 +6300,61 @@ class Context:
     def resolve_recursively(self):
         task_targets_list = self.get_tasks_and_targets_to_process()
         for task, targets_to_process in task_targets_list:
-            config, target_configs = self.iterate_over_task(
+            self.iterate_over_task(task=task, targets_to_process=targets_to_process)
+
+    def write_exports(self):
+        """
+        Write what this build exports.
+
+        This includes:
+        - one configuration per target asked
+        - the manifest
+
+        First, it writes into `exports.pending/`, then moves it under `exports/`.
+
+        The first export generates an `exports/` that is complete. A later one (e.g.
+        another consumer asking another target of this build) adds its files to what is
+        there, since the targets a build was asked accumulate.
+        """
+        for task, targets_to_process in self.get_tasks_and_targets_to_process():
+            _, target_configs = self.iterate_over_task(
                 task=task, targets_to_process=targets_to_process
             )
+            for target_config in target_configs:
+                # The definition yields one configuration per target, for all the
+                # targets. So this is where the narrowing is applied.
+                if target_config.targets[0] not in targets_to_process:
+                    continue
+                self.write_config_file(
+                    task=task,
+                    config=target_config,
+                    target=target_config.targets[0],
+                )
+        self.write_export_manifest()
 
-            if self.context.options.export:
-                for target_config in target_configs:
-                    # The definition yields one configuration per target, for all the
-                    # targets. So this is where the narrowing is applied.
-                    if target_config.targets[0] not in targets_to_process:
-                        continue
-                    self.write_config_file(
-                        task=task,
-                        config=target_config,
-                        target=target_config.targets[0],
-                    )
-            self.cleanup_old_build_files(config=config)
+        pending = self.make_output_path(PENDING_EXPORTS_DIRNAME)
+        complete = self.make_output_path(EXPORTS_DIRNAME)
+        if not os.path.isdir(complete):
+            os.rename(pending, complete)
+            return
 
-        if self.context.options.export:
-            self.write_export_manifest()
+        # The export manifest holds the list of the exported configurations.
+        # Therefore, it must be copied last to avoid advertising for a content that
+        # isn't copied yet. And doing so, avoids an inconsistent state on crash.
+        manifest_name = self.make_dep_manifest_subpath()
+        shutil.copytree(
+            pending,
+            complete,
+            dirs_exist_ok=True,
+            ignore=lambda directory, names: (
+                [manifest_name] if directory == pending else []
+            ),
+        )
+        shutil.copy2(
+            os.path.join(pending, manifest_name),
+            os.path.join(complete, manifest_name),
+        )
+        helpers.remove_tree(pending)
 
     def make_export_manifest(self):
         """
@@ -6068,7 +6676,6 @@ class Context:
             config, _ = self.iterate_over_task(
                 task=task, targets_to_process=targets_to_process
             )
-            self.cleanup_old_build_files(config=config)
 
             if not self.context.options.no_copy_artifacts and self.deps_build:
                 binary_artifacts = [

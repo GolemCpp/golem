@@ -1,0 +1,4 @@
+/.clangd
+/build
+/golemfile.lock
+/cache

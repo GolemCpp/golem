@@ -93,7 +93,7 @@ class Pinning(Enum):
         REVISION -> resolved.revision      what that resolved to
 
     Only REVISION needs a resolution to name a root. A dependency is the one
-    kind that writes its resolution down, in `dependencies.json`, therefore it
+    kind that writes its resolution down, in the lock, therefore it
     is the one kind that can afford REVISION. The others name their root from
     what was configured, so `golem configure` locates them with the network
     closed.
@@ -147,12 +147,14 @@ class ResourceManager:
             read_manifest=read_manifest,
         )
 
-    def guard_install(self, cached_resource, populate) -> str:
+    def guard_install(self, cached_resource, populate, is_content_ready=None) -> str:
         """
         Fetch a source into a staging directory, then swap it into place with
         its manifest in one step (see CacheManager.guard_install).
         """
-        return self.cache_manager.guard_install(cached_resource, populate)
+        return self.cache_manager.guard_install(
+            cached_resource, populate, is_content_ready=is_content_ready
+        )
 
     def guard_refresh(self, cached_resource, refresh) -> str:
         """
@@ -160,6 +162,13 @@ class ResourceManager:
         CacheManager.guard_refresh).
         """
         return self.cache_manager.guard_refresh(cached_resource, refresh)
+
+    def lock_resource(self, cached_resource):
+        """
+        Lock a resource root for a sub-invocation reading it (see
+        CacheManager.lock_resource).
+        """
+        return self.cache_manager.lock_resource(cached_resource)
 
     # -- what a kind says for itself: data, not mechanism -------------------
 
@@ -340,6 +349,21 @@ class ResourceManager:
         """
         return network.is_allowed() and not cached_resource.is_read_only
 
+    def make_content_ready(self, cached_resource, item) -> bool:
+        """
+        Ensure the content of the cached resource is available, and in valid state.
+
+        Perform a migration if needed, when the content was fetched in a different
+        mode, as an example.
+        """
+        if not self.is_installed(cached_resource):
+            return False
+
+        if not self.may_migrate(cached_resource):
+            return True
+
+        return self.migrate(cached_resource, item)
+
     def install(self, item, refresh=True, cached_resource=None):
         """
         Install the item in cache, and return the cached resource holding it.
@@ -361,16 +385,7 @@ class ResourceManager:
         if cached_resource is None:
             cached_resource = self.resolve_cached_resource(item)
 
-        installed = self.is_installed(cached_resource)
-
-        if (
-            installed
-            and self.may_migrate(cached_resource)
-            and not self.migrate(cached_resource, item)
-        ):
-            # What the root holds is not what is asked for any more, and cannot
-            # be turned into it. Obtain it again instead.
-            installed = False
+        installed = self.make_content_ready(cached_resource, item)
 
         if installed and not refresh:
             return cached_resource
@@ -396,6 +411,7 @@ class ResourceManager:
                 lambda staging_root: self.populate(
                     self.source_path(staging_root), item
                 ),
+                is_content_ready=lambda: self.make_content_ready(cached_resource, item),
             )
 
         self.post_install(cached_resource.path, item)

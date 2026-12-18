@@ -63,6 +63,7 @@ Have a look at the full example in [examples/minimal](/examples/minimal).
 - [examples/cppfront](/examples/cppfront) - Basic cppfront program.
 - [examples/dependencies](/examples/dependencies) - Override resolved dependency versions with `overrides.json`.
 - [examples/hello](/examples/hello) - Smallest Hello World program.
+- [examples/lock](/examples/lock) - Resolve a deep dependency tree with a diamond and read it in the lock file.
 - [examples/minimal](/examples/minimal) - Basic library plus program with a dependency.
 - [examples/modules](/examples/modules) - Basic library plus program with a dependency using C++ modules.
 - [examples/package](/examples/package) - Build and package a Qt application.
@@ -170,7 +171,7 @@ The commands are presented in the order they are expected to be called, when nee
 
 - [golem init](https://golemcpp.org/docs/commands/golem-init/) to generate a documented starter `golemfile.py`
 - [golem configure](https://golemcpp.org/docs/commands/golem-configure/) to configure your project
-- [golem resolve (if using dependencies)](https://golemcpp.org/docs/commands/golem-resolve/) to retrieve and configure dependencies
+- [golem resolve (if using dependencies)](https://golemcpp.org/docs/commands/golem-resolve/) to resolve and retrieve dependencies
   - About the [Cache System](https://golemcpp.org/docs/advanced/cache-system/)
   - About managing [Dependencies](https://golemcpp.org/docs/advanced/dependencies/)
   - About the [Recipes](https://golemcpp.org/docs/advanced/recipes/)
