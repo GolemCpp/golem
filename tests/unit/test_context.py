@@ -989,7 +989,11 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
     # A resolve stands in a scratch of the root's, named by the ask's id, reads
     # the lock as the walk has it so far, and exports nothing: --export is a
     # switch for the build, carried along with the options configure persists.
-    assert "--build-dir=/tmp/build/golem/resolve/deadbeef" in calls[0]
+    # Joined the way the code joins it, since the separator is the platform's.
+    assert (
+        "--build-dir={}".format(os.path.join("/tmp/build/golem/resolve", "deadbeef"))
+        in calls[0]
+    )
     assert "--lock=/tmp/build/golem/asked/golemfile.lock.pending" in calls[0]
     assert "--export" in calls[0]
     assert not any(arg.startswith("--export=") for arg in calls[0])
