@@ -6,10 +6,12 @@ from datetime import timezone
 import pytest
 
 from support import make_source
+from golemcpp.golem import build_manifest
 from golemcpp.golem import cache_configuration
 from golemcpp.golem import resource_manifest
 from golemcpp.golem import command_cache
 from golemcpp.golem import helpers
+from golemcpp.golem.build_slug import BuildSlug
 
 
 def days_ago(days) -> str:
@@ -660,3 +662,150 @@ def test_purge_removes_legacy_flat_entry(capsys, tmp_path):
     assert run(tmp_path, "purge", "--yes") == 0
     assert "Removed 1 resource(s)" in capsys.readouterr().out
     assert not os.path.exists(os.path.join(str(tmp_path), "mylogger@fsys.home+-"))
+
+
+# -- the two levels under a resource root -----------------------------------
+
+
+def make_slug():
+    return BuildSlug(
+        osystem="linux",
+        arch="x86_64",
+        compiler="gcc-15.2.0",
+        runtime_link="shared",
+        runtime_variant="debug",
+        link="static",
+        variant="debug",
+    )
+
+
+def seed_slug(resource_root, name=None, identified=True, builds=()):
+    """Make a slug directory with the builds under it, as a build leaves them."""
+    slug_root = os.path.join(resource_root, name or str(make_slug()))
+    os.makedirs(slug_root, exist_ok=True)
+    if identified:
+        build_manifest.SlugManifest.create(make_slug()).write_to_root(slug_root)
+
+    for built, last_used in builds:
+        build_root = os.path.join(slug_root, built)
+        os.makedirs(build_root, exist_ok=True)
+        with open(
+            os.path.join(build_root, "payload"), "w", encoding="utf-8"
+        ) as fileout:
+            fileout.write("x" * 64)
+        manifest = build_manifest.BuildManifest(id="7f03b2d1", built=built)
+        if last_used is not None:
+            manifest.last_used_at = last_used
+        manifest.write_to_root(build_root)
+
+    return slug_root
+
+
+def seed_resource_with_builds(cache_root, name, builds, last_used=None):
+    resource_root = seed_resource(
+        cache_root,
+        cache_configuration.DEPENDENCIES_SUBDIR,
+        name,
+        kind=resource_manifest.ResourceKind.DEPENDENCY,
+        last_used=last_used,
+    )
+    seed_slug(resource_root, builds=builds)
+    return resource_root
+
+
+def test_unidentified_reports_a_build_directory_without_a_manifest(capsys, tmp_path):
+    resource_root = seed_resource(
+        str(tmp_path),
+        cache_configuration.DEPENDENCIES_SUBDIR,
+        "@a@@h#1",
+        kind=resource_manifest.ResourceKind.DEPENDENCY,
+    )
+    slug_root = seed_slug(resource_root, builds=[("c02d5f88", days_ago(1))])
+    os.makedirs(os.path.join(slug_root, "9e71b04a"), exist_ok=True)
+
+    assert run(tmp_path, "unidentified") == 0
+
+    printed = capsys.readouterr().out
+    assert "Unidentified build directories" in printed
+    assert os.path.join(slug_root, "9e71b04a") in printed
+    # The build that carries a manifest stays out of the list.
+    assert os.path.join(slug_root, "c02d5f88") not in printed
+
+
+def test_unidentified_reports_a_level_still_being_written(capsys, tmp_path):
+    resource_root = seed_resource(
+        str(tmp_path),
+        cache_configuration.DEPENDENCIES_SUBDIR,
+        "@a@@h#1",
+        kind=resource_manifest.ResourceKind.DEPENDENCY,
+    )
+    staging = seed_slug(resource_root, name=str(make_slug()) + ".tmp")
+
+    assert run(tmp_path, "unidentified") == 0
+
+    assert staging in capsys.readouterr().out
+
+
+def test_purge_older_than_removes_the_builds_nothing_has_used(capsys, tmp_path):
+    # A resource is never older than its builds, so a live resource can still
+    # carry a build for a compiler nobody has used in months.
+    resource_root = seed_resource_with_builds(
+        str(tmp_path),
+        "@a@@h#1",
+        builds=[("c02d5f88", days_ago(200)), ("9e71b04a", days_ago(1))],
+        last_used=days_ago(1),
+    )
+    slug_root = os.path.join(resource_root, str(make_slug()))
+
+    assert run(tmp_path, "purge", "--older-than=90d", "--yes") == 0
+
+    printed = capsys.readouterr().out
+    assert "build directories" in printed
+    assert not os.path.exists(os.path.join(slug_root, "c02d5f88"))
+    assert os.path.isdir(os.path.join(slug_root, "9e71b04a"))
+    # One build is still in use, so the resource and the slug both stay.
+    assert os.path.isdir(resource_root)
+    assert os.path.isdir(slug_root)
+
+
+def test_purge_older_than_removes_a_slug_left_empty_by_its_builds(tmp_path):
+    resource_root = seed_resource_with_builds(
+        str(tmp_path),
+        "@a@@h#1",
+        builds=[("c02d5f88", days_ago(200)), ("9e71b04a", days_ago(200))],
+        last_used=days_ago(1),
+    )
+    slug_root = os.path.join(resource_root, str(make_slug()))
+
+    assert run(tmp_path, "purge", "--older-than=90d", "--yes") == 0
+
+    assert not os.path.exists(slug_root)
+    assert os.path.isdir(resource_root)
+
+
+def test_purge_older_than_removes_a_stale_resource_whole(tmp_path):
+    # A stale resource is removed whole, its builds with it. Using a build
+    # refreshes the resource, so a stale resource means every build under it is
+    # stale too.
+    resource_root = seed_resource_with_builds(
+        str(tmp_path),
+        "@a@@h#1",
+        builds=[("c02d5f88", days_ago(200))],
+        last_used=days_ago(200),
+    )
+
+    assert run(tmp_path, "purge", "--older-than=90d", "--yes") == 0
+
+    assert not os.path.exists(resource_root)
+
+
+def test_a_long_listing_prints_what_the_builds_were_configured_for(capsys, tmp_path):
+    seed_resource_with_builds(
+        str(tmp_path), "@a@@h#1", builds=[("c02d5f88", days_ago(2))]
+    )
+
+    assert run(tmp_path, "list", "--long") == 0
+
+    printed = capsys.readouterr().out
+    assert "built for  {}".format(make_slug()) in printed
+    assert "c02d5f88" in printed

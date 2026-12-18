@@ -11,6 +11,7 @@ from datetime import timezone
 
 from golemcpp.golem.cache_configuration import get_cache_configuration
 from golemcpp.golem.settings import get_settings
+from golemcpp.golem import build_slug
 from golemcpp.golem import cache_manager
 from golemcpp.golem import helpers
 from golemcpp.golem import resource_manager
@@ -27,7 +28,7 @@ KEY_WIDTH = 44
 ELLIPSIS = "..."
 NOTHING = "-"
 
-# The listing columns holding a size and an age (see resource_cells). Both are
+# The listing columns holding a size and an age (see make_resource_cells). Both are
 # compared down the column instead of read across the line, therefore they are
 # the two that align right.
 RIGHT_ALIGNED_COLUMNS = (4, 5)
@@ -125,7 +126,7 @@ def humanize_age(value: str) -> str:
     return "{}d ago".format(days)
 
 
-def resource_label(resource: cache_manager.CachedResource) -> str:
+def make_resource_label(resource: cache_manager.CachedResource) -> str:
     if resource.manifest is None:
         return str(resource.cache_key)
     return Source.from_manifest(resource.manifest).label or str(resource.cache_key)
@@ -140,7 +141,7 @@ def shorten(text: str, width: int) -> str:
     return text[:head] + ELLIPSIS + text[len(text) - kept // 2 :]
 
 
-def resource_version(resource) -> str:
+def make_resource_version(resource) -> str:
     """
     Make the cell saying which version of its source a resource holds: the
     reference it resolved to, and the commit under that reference when the two
@@ -158,7 +159,7 @@ def resource_version(resource) -> str:
     return " ".join(part for part in parts if part) or NOTHING
 
 
-def resource_origin(resource) -> str:
+def make_resource_origin(resource) -> str:
     """
     Make the cell saying how a resource was obtained: the mode a repository was
     fetched with, or that it was copied from a directory, which has no history to
@@ -173,8 +174,8 @@ def resource_origin(resource) -> str:
     return mode.value if mode else NOTHING
 
 
-def resource_flags(resource) -> str:
-    """Say what is worth knowing about a root beyond what it holds."""
+def make_resource_flags(resource) -> str:
+    """Make the cell saying what is worth knowing beyond what a root holds."""
     if resource.is_identified and not resource.is_installed:
         # A root carrying a manifest and no source directory is an install that
         # never finished.
@@ -182,25 +183,33 @@ def resource_flags(resource) -> str:
     return ""
 
 
-def resource_cells(resource) -> tuple:
+def make_resource_cells(resource) -> tuple:
     """Make the columns of one listing line, in the order they are printed."""
     return (
         resource.kind,
         shorten(str(resource.cache_key), KEY_WIDTH),
-        resource_version(resource),
-        resource_origin(resource),
+        make_resource_version(resource),
+        make_resource_origin(resource),
         helpers.format_size(resource.size_bytes),
         humanize_age(resource.last_used_at),
-        resource_flags(resource),
+        make_resource_flags(resource),
     )
 
 
-def column_widths(rows) -> list:
+def measure_column_widths(rows) -> list:
     """Measure how wide every column has to be for the rows sharing a listing."""
     return [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
 
 
-def resource_details(resource) -> list:
+def make_slug_label(slug) -> str:
+    """Make the slug directory name."""
+    try:
+        return str(build_slug.BuildSlug.from_dict(slug.slug))
+    except (TypeError, ValueError):
+        return NOTHING
+
+
+def make_resource_details(resource) -> list:
     """
     Make the (label, value) pairs `--long` adds under a resource. Every resource
     shows the same ones, so an entry saying nothing about itself is visibly that.
@@ -262,7 +271,10 @@ class CacheCommandHandler:
         print("  size           Show storage totals per cache and per resource kind")
         print("  remove         Delete resources matching a path substring or regex")
         print("  purge          Delete every resource from the caches")
-        print("  unidentified   List (or --remove) resources without a valid manifest")
+        print(
+            "  unidentified   List (or --remove) resources and build directories"
+            " without a valid manifest"
+        )
         print("")
         print("Options:")
         print("  --kind=<kind>          Filter by resource kind (dependency, tool,")
@@ -294,10 +306,10 @@ class CacheCommandHandler:
             self._manager = cache_manager.get_cache_manager(cache_configuration)
         return self._manager
 
-    def _older_than_cutoff(self):
+    def _make_older_than_cutoff(self):
         """
-        The moment a resource has to have been used before to be selected, or
-        None when nothing narrows the selection by age.
+        Make the cutoff a resource has to have been used before to be selected,
+        or None when nothing narrows the selection by age.
         """
         if not self.options.older_than:
             return None
@@ -307,18 +319,18 @@ class CacheCommandHandler:
         """Does anything select less than every resource in every cache?"""
         return any((self.options.kind, self.options.cache, self.options.older_than))
 
-    def _cache_filter(self):
+    def _make_cache_filter(self):
         if not self.options.cache:
             return None
         return os.path.abspath(
             helpers.make_absolute_path(self.options.cache, os.getcwd())
         )
 
-    def _scanned_resources(self, compute_size=True):
+    def _scan_resources(self, compute_size=True, by_age=True):
         manager = self.make_manager()
         resources = manager.scan(compute_size=compute_size)
 
-        cache_filter = self._cache_filter()
+        cache_filter = self._make_cache_filter()
         if cache_filter is not None:
             resources = [
                 resource
@@ -331,7 +343,7 @@ class CacheCommandHandler:
                 resources, self.options.kind
             )
 
-        cutoff = self._older_than_cutoff()
+        cutoff = self._make_older_than_cutoff() if by_age else None
         if cutoff is not None:
             resources = [
                 resource for resource in resources if is_older_than(resource, cutoff)
@@ -348,10 +360,12 @@ class CacheCommandHandler:
     # -- list -------------------------------------------------------------
 
     def handle_list(self) -> int:
-        resources = self._scanned_resources()
+        resources = self._scan_resources()
 
         if self.options.as_json:
-            print(json.dumps([self._resource_to_dict(r) for r in resources], indent=2))
+            print(
+                json.dumps([self._make_resource_dict(r) for r in resources], indent=2)
+            )
             return 0
 
         if not resources:
@@ -360,32 +374,34 @@ class CacheCommandHandler:
 
         # Widths are taken over every resource listed, so the caches line up with
         # each other and not only within their own group.
-        widths = column_widths([resource_cells(resource) for resource in resources])
+        widths = measure_column_widths(
+            [make_resource_cells(resource) for resource in resources]
+        )
 
         groups = list(self._group_by_cache(resources))
         print("Cached resources:")
         for location, group in groups:
             print("")
-            print(self._cache_header(location, group))
+            print(self._make_cache_header(location, group))
             for resource in group:
                 self._print_resource(resource, widths)
 
         if len(groups) > 1:
             print("")
-            print("Total: {}".format(self._totals(resources)))
+            print("Total: {}".format(self._make_totals(resources)))
         return 0
 
     @staticmethod
-    def _totals(resources) -> str:
+    def _make_totals(resources) -> str:
         return "{} resource(s), {}".format(
             len(resources),
             helpers.format_size(sum(resource.size_bytes for resource in resources)),
         )
 
-    def _cache_header(self, location, group) -> str:
+    def _make_cache_header(self, location, group) -> str:
         read_only = any(resource.is_read_only for resource in group)
         return "{}{}: {}".format(
-            location, " (read-only)" if read_only else "", self._totals(group)
+            location, " (read-only)" if read_only else "", self._make_totals(group)
         )
 
     def _group_by_cache(self, resources):
@@ -410,7 +426,7 @@ class CacheCommandHandler:
                 emitted.add(location)
                 yield location, group
 
-    def _resource_to_dict(self, resource) -> dict:
+    def _make_resource_dict(self, resource) -> dict:
         return {
             "kind": resource.kind,
             "cache_key": resource.cache_key,
@@ -428,7 +444,7 @@ class CacheCommandHandler:
         }
 
     def _print_resource(self, resource, widths) -> None:
-        cells = resource_cells(resource)
+        cells = make_resource_cells(resource)
         aligned = [
             cell.rjust(width) if column in RIGHT_ALIGNED_COLUMNS else cell.ljust(width)
             for column, (cell, width) in enumerate(zip(cells, widths))
@@ -438,11 +454,34 @@ class CacheCommandHandler:
         if not self.options.long:
             return
 
-        details = resource_details(resource)
+        details = make_resource_details(resource)
         label_width = max(len(label) for label, _ in details)
         for label, value in details:
             print("      {}  {}".format(label.ljust(label_width), value))
+
+        self._print_builds(resource)
         print("")
+
+    def _print_builds(self, resource) -> None:
+        """
+        Print what was built under a resource, by configuration.
+
+        Read from the manifests rather than from the names.
+        """
+        for slug in self.make_manager().scan_slugs(resource):
+            print(
+                "      built for  {}".format(
+                    make_slug_label(slug) if slug.is_identified else NOTHING
+                )
+            )
+            for build in slug.builds:
+                print(
+                    "        {}  {}  ({})".format(
+                        build.name,
+                        humanize_age(build.last_used_at),
+                        helpers.format_size(build.size_bytes),
+                    )
+                )
 
     # -- caches -----------------------------------------------------------
 
@@ -479,7 +518,7 @@ class CacheCommandHandler:
     # -- size -------------------------------------------------------------
 
     def handle_size(self) -> int:
-        resources = self._scanned_resources()
+        resources = self._scan_resources()
 
         per_cache = {}
         per_kind = {}
@@ -525,30 +564,55 @@ class CacheCommandHandler:
     # -- deletion helpers -------------------------------------------------
 
     def _delete_with_confirmation(self, resources, prompt) -> int:
-        if not resources:
-            print("No matching resources.")
+        return self._delete_selected(
+            resources,
+            prompt,
+            many="resource(s)",
+            nothing="resources",
+            describe=lambda resource: "  [{}] {}  ({})  {}".format(
+                resource.kind,
+                make_resource_label(resource),
+                helpers.format_size(resource.size_bytes),
+                resource.path,
+            ),
+            remove=cache_manager.CacheManager.remove_resources,
+        )
+
+    def _delete_levels_with_confirmation(self, levels, prompt) -> int:
+        """Delete slug or build directories, which carry no kind and no key."""
+        return self._delete_selected(
+            levels,
+            prompt,
+            many="build directories",
+            nothing="build directories",
+            describe=lambda level: "  {}  ({})".format(
+                level.path, helpers.format_size(level.size_bytes)
+            ),
+            remove=cache_manager.CacheManager.remove_levels,
+        )
+
+    def _delete_selected(self, items, prompt, many, nothing, describe, remove) -> int:
+        """
+        List what was selected, confirm, and delete it.
+
+        `many` names what is being deleted beside a count, and `nothing` names it
+        where there is no count to give.
+        """
+        if not items:
+            print("No matching {}.".format(nothing))
             return 0
 
-        total = sum(resource.size_bytes for resource in resources)
+        total = sum(item.size_bytes for item in items)
         print(
-            "Selected {} resource(s), {}:".format(
-                len(resources), helpers.format_size(total)
-            )
+            "Selected {} {}, {}:".format(len(items), many, helpers.format_size(total))
         )
-        for resource in resources:
-            print(
-                "  [{}] {}  ({})  {}".format(
-                    resource.kind,
-                    resource_label(resource),
-                    helpers.format_size(resource.size_bytes),
-                    resource.path,
-                )
-            )
+        for item in items:
+            print(describe(item))
 
-        deletable = [resource for resource in resources if not resource.is_read_only]
-        read_only = [resource for resource in resources if resource.is_read_only]
+        deletable = [item for item in items if not item.is_read_only]
+        read_only = [item for item in items if item.is_read_only]
         if read_only:
-            print("Skipping {} resource(s) in read-only caches.".format(len(read_only)))
+            print("Skipping {} {} in read-only caches.".format(len(read_only), many))
 
         if self.options.dry_run:
             print("Dry run: nothing was deleted.")
@@ -562,11 +626,11 @@ class CacheCommandHandler:
             print("Aborted. Nothing was deleted.")
             return 0
 
-        removed, _ = cache_manager.CacheManager.remove_resources(deletable)
-        freed = sum(resource.size_bytes for resource in removed)
+        removed, _ = remove(deletable)
+        freed = sum(item.size_bytes for item in removed)
         print(
-            "Removed {} resource(s), freed {}.".format(
-                len(removed), helpers.format_size(freed)
+            "Removed {} {}, freed {}.".format(
+                len(removed), many, helpers.format_size(freed)
             )
         )
         return 0
@@ -585,7 +649,7 @@ class CacheCommandHandler:
             self.print_help()
             return 1
 
-        resources = self._scanned_resources()
+        resources = self._scan_resources()
         selected = cache_manager.CacheManager.select(
             resources, self.options.pattern, use_regex=self.options.regex
         )
@@ -594,47 +658,146 @@ class CacheCommandHandler:
     # -- purge ------------------------------------------------------------
 
     def handle_purge(self) -> int:
-        resources = self._scanned_resources()
+        resources = self._scan_resources()
         # Purging takes everything unless something narrows it, and the prompt
         # says which of the two is about to happen.
-        return self._delete_with_confirmation(
+        purged = self._delete_with_confirmation(
             resources,
             "Purge {} resource(s) from the caches?".format(
                 "these" if self._is_narrowed() else "ALL"
             ),
         )
 
+        # The same pass reaches the builds a live resource still keeps, so one
+        # `--older-than` cleans every level (see _find_stale_levels_under).
+        stale = self._find_stale_levels_under(resources)
+        if not stale:
+            return purged
+
+        return (
+            self._delete_levels_with_confirmation(
+                stale, "Delete these build directories as well?"
+            )
+            or purged
+        )
+
+    def _find_stale_levels_under(self, selected_resources):
+        """
+        Find the stale builds of a live resource.
+
+        A resource that is not stale can hold stale builds. But, if every builds of
+        a slug are stale, then the slug goes with them.
+        """
+        cutoff = self._make_older_than_cutoff()
+        if cutoff is None:
+            return []
+
+        manager = self.make_manager()
+        taken_whole = {resource.path for resource in selected_resources}
+        stale = []
+
+        for resource in self._scan_resources(by_age=False):
+            if resource.path in taken_whole or not resource.is_identified:
+                continue
+
+            for slug in manager.scan_slugs(resource):
+                if not slug.is_identified:
+                    # Reported by `unidentified`, which is where a directory
+                    # saying nothing about itself is answered.
+                    continue
+
+                dead = [build for build in slug.builds if is_older_than(build, cutoff)]
+                if slug.builds and len(dead) == len(slug.builds):
+                    stale.append(slug)
+                    continue
+
+                stale.extend(dead)
+
+        return stale
+
     # -- unidentified -----------------------------------------------------
 
     def handle_unidentified(self) -> int:
-        resources = self._scanned_resources()
+        resources = self._scan_resources()
         unidentified = cache_manager.CacheManager.unidentified(resources)
+        unidentified_levels = self._find_unidentified_levels(resources)
 
         if not self.options.remove:
             if self.options.as_json:
                 print(
                     json.dumps(
-                        [self._resource_to_dict(r) for r in unidentified], indent=2
+                        [self._make_resource_dict(r) for r in unidentified]
+                        + [
+                            self._make_level_dict(level)
+                            for level in unidentified_levels
+                        ],
+                        indent=2,
                     )
                 )
                 return 0
-            if not unidentified:
+            if not unidentified and not unidentified_levels:
                 print("No unidentified resources found.")
                 return 0
-            print("Unidentified resources (no valid manifest):")
-            for resource in unidentified:
-                print(
-                    "  {}  ({})  cache: {}".format(
-                        resource.path,
-                        helpers.format_size(resource.size_bytes),
-                        resource.cache_root,
+            if unidentified:
+                print("Unidentified resources (no valid manifest):")
+                for resource in unidentified:
+                    print(
+                        "  {}  ({})  cache: {}".format(
+                            resource.path,
+                            helpers.format_size(resource.size_bytes),
+                            resource.cache_root,
+                        )
                     )
-                )
+            if unidentified_levels:
+                print("Unidentified build directories (no valid manifest):")
+                for level in unidentified_levels:
+                    print(
+                        "  {}  ({})  cache: {}".format(
+                            level.path,
+                            helpers.format_size(level.size_bytes),
+                            level.cache_root,
+                        )
+                    )
             return 0
 
-        return self._delete_with_confirmation(
+        removed = self._delete_with_confirmation(
             unidentified, "Delete these unidentified resource(s)?"
         )
+        if unidentified_levels:
+            removed = (
+                self._delete_levels_with_confirmation(
+                    unidentified_levels,
+                    "Delete these unidentified build directories(s)?",
+                )
+                or removed
+            )
+        return removed
+
+    def _find_unidentified_levels(self, resources):
+        """Find every unidentified slug and build directory."""
+        manager = self.make_manager()
+        found = []
+
+        for resource in resources:
+            if not resource.is_identified:
+                # Nothing under an unidentified resource is identified either, and
+                # the resource itself is already reported.
+                continue
+
+            for slug in manager.scan_slugs(resource):
+                found.extend(build for build in slug.builds if not build.is_identified)
+                if not slug.is_identified:
+                    found.append(slug)
+
+        return found
+
+    def _make_level_dict(self, level) -> dict:
+        return {
+            "path": level.path,
+            "cache": level.cache_root,
+            "size_bytes": level.size_bytes,
+            "last_used_at": level.last_used_at,
+        }
 
     # -- dispatch ---------------------------------------------------------
 
@@ -657,7 +820,7 @@ class CacheCommandHandler:
         # Read before anything scans a cache, so a duration written wrong is said
         # so straight away rather than after walking every location.
         try:
-            self._older_than_cutoff()
+            self._make_older_than_cutoff()
         except ValueError as error:
             print("ERROR: {}".format(error))
             return 1

@@ -2,15 +2,19 @@ import os
 
 import pytest
 
+from golemcpp.golem import build_manifest
 from golemcpp.golem import cache_configuration
+from golemcpp.golem import safe_part
+from golemcpp.golem.build_slug import BuildSlug
 from golemcpp.golem import cache_directory
-from golemcpp.golem import cache_lock
 from golemcpp.golem import resource_manifest
 from golemcpp.golem import cache_manager
 from golemcpp.golem.resource import Resource
 from golemcpp.golem.resource_manifest import ResourceKind, ResourceManifest
 from golemcpp.golem.resolved_version import ResolvedVersion
 from golemcpp.golem.source import Source
+
+import support
 from support import make_cache_configuration, make_source
 from golemcpp.golem.locator import Locator
 
@@ -372,13 +376,9 @@ def test_guard_install_stages_the_manifest_with_the_content(tmp_path):
     assert not os.path.exists(cached.staging_path)
 
 
-def taken_by_somebody_else(cached):
+def locked_by_somebody_else(cached):
     """Whether another golem would have to wait for this root right now."""
-    try:
-        with cache_lock.held(cached.lock_path, timeout=0):
-            return False
-    except RuntimeError:
-        return True
+    return support.locked_by_another_golem(cached.lock_path)
 
 
 def test_guard_install_holds_the_root_while_it_stages_and_swaps(tmp_path):
@@ -390,18 +390,51 @@ def test_guard_install_holds_the_root_while_it_stages_and_swaps(tmp_path):
 
     held = []
     manager.guard_install(
-        cached, lambda staging_root: held.append(taken_by_somebody_else(cached))
+        cached, lambda staging_root: held.append(locked_by_somebody_else(cached))
     )
 
     assert held == [True]
     # Let go of on the way out: the next golem does not wait for a finished one.
-    assert taken_by_somebody_else(cached) is False
+    assert locked_by_somebody_else(cached) is False
     # The file it left behind is not a resource: what it holds is nothing, and
     # the inventory only looks at directories.
     assert os.path.isfile(cached.lock_path)
     assert [scanned.path for scanned in manager.scan(compute_size=False)] == [
         cached.path
     ]
+
+
+def test_an_install_whose_work_was_done_while_it_waited_fetches_nothing(tmp_path):
+    # Another golem installed the very source this one wanted, and a root is
+    # complete the moment it is there, so there is nothing left to fetch.
+    cache_dir = cache_directory.CacheDirectory(location=str(tmp_path / "cache"))
+    manager = make_classic_manager(cache_dir)
+    cached = manager.make_cached_resource(cache_dir, make_tool_resource())
+
+    def populate(staging_root):
+        raise AssertionError("fetched a source another golem had already installed")
+
+    root = manager.guard_install(cached, populate, is_content_ready=lambda: True)
+
+    assert root == cached.path
+    assert not os.path.exists(cached.staging_path)
+
+
+def test_an_install_calls_is_content_ready_once_the_root_is_locked(tmp_path):
+    # Called under the lock rather than before it, the value read before it being
+    # what sent this golem to wait in the first place.
+    cache_dir = cache_directory.CacheDirectory(location=str(tmp_path / "cache"))
+    manager = make_classic_manager(cache_dir)
+    cached = manager.make_cached_resource(cache_dir, make_tool_resource())
+
+    called = []
+    manager.guard_install(
+        cached,
+        lambda staging_root: None,
+        is_content_ready=lambda: called.append(locked_by_somebody_else(cached)),
+    )
+
+    assert called == [True]
 
 
 def test_guard_refresh_holds_the_root_while_it_is_brought_up_to_date(tmp_path):
@@ -411,11 +444,11 @@ def test_guard_refresh_holds_the_root_while_it_is_brought_up_to_date(tmp_path):
 
     held = []
     manager.guard_refresh(
-        cached, lambda path: held.append(taken_by_somebody_else(cached))
+        cached, lambda path: held.append(locked_by_somebody_else(cached))
     )
 
     assert held == [True]
-    assert taken_by_somebody_else(cached) is False
+    assert locked_by_somebody_else(cached) is False
 
 
 def test_guard_install_refuses_a_scanned_resource(tmp_path):
@@ -548,3 +581,184 @@ def test_remove_resources_skips_a_resource_that_is_already_gone(tmp_path):
     cached = manager.resolve_cached_resource(make_tool_resource())
 
     assert manager.remove_resources([cached]) == ([], [])
+
+
+def test_a_resource_being_installed_is_unidentified_whatever_it_contains(tmp_path):
+    # guard_install stages under `<root>.tmp` with the manifest inside it. A
+    # killed golem leaves one of those behind, and without the name rule it would
+    # list as a resource of its own.
+    cache_root = str(tmp_path / "cache")
+    make_resource(
+        cache_root,
+        cache_configuration.TOOLS_SUBDIR,
+        "demo.tmp",
+        manifest_kind=ResourceKind.TOOL,
+    )
+    manager = make_classic_manager(cache_directory.CacheDirectory(location=cache_root))
+
+    scanned = manager.scan(compute_size=False)
+
+    assert [resource.is_identified for resource in scanned] == [False]
+    assert cache_manager.CacheManager.unidentified(scanned) == scanned
+
+
+# -- the two levels under a resource root -----------------------------------
+
+
+def make_slug(variant="debug"):
+    return BuildSlug(
+        osystem="linux",
+        arch="x86_64",
+        compiler="gcc-15.2.0",
+        runtime_link="shared",
+        runtime_variant="debug",
+        link="static",
+        variant=variant,
+    )
+
+
+def make_minimizing_manager(*locations):
+    return cache_manager.get_cache_manager(
+        make_cache_configuration(
+            *locations, minimization_enabled=True, minimization_length=8
+        )
+    )
+
+
+def test_a_slug_directory_is_named_after_the_slug_without_minimization(tmp_path):
+    manager = make_classic_manager(
+        cache_directory.CacheDirectory(location=str(tmp_path))
+    )
+
+    assert manager.make_slug_directory(
+        str(tmp_path / "r"), make_slug()
+    ) == os.path.join(str(tmp_path / "r"), "linux~x86_64~gcc-15.2.0~sh~d~st~d")
+
+
+def test_a_minimized_slug_directory_is_named_after_its_fields(tmp_path):
+    # The digest covers the fields, not the name. The name abbreviates `shared`
+    # to `sh`, so a digest of the name would rename every build the day an
+    # abbreviation changed.
+    manager = make_minimizing_manager(
+        cache_directory.CacheDirectory(location=str(tmp_path))
+    )
+
+    named = manager.make_slug_directory(str(tmp_path / "r"), make_slug())
+
+    assert os.path.basename(named) == safe_part.digest(make_slug().canonical(), 8)
+    assert len(os.path.basename(named)) == 8
+
+
+def test_two_slugs_differing_in_one_field_are_two_directories(tmp_path):
+    manager = make_minimizing_manager(
+        cache_directory.CacheDirectory(location=str(tmp_path))
+    )
+
+    assert manager.make_slug_directory(
+        str(tmp_path / "r"), make_slug(variant="debug")
+    ) != manager.make_slug_directory(str(tmp_path / "r"), make_slug(variant="release"))
+
+
+def test_an_existing_readable_slug_directory_keeps_its_name(tmp_path):
+    # The same rule `_get_resource_location` follows one level up, so a cache
+    # populated before minimization stays usable.
+    manager = make_minimizing_manager(
+        cache_directory.CacheDirectory(location=str(tmp_path))
+    )
+    readable = tmp_path / "r" / "linux~x86_64~gcc-15.2.0~sh~d~st~d"
+    readable.mkdir(parents=True)
+
+    assert manager.make_slug_directory(str(tmp_path / "r"), make_slug()) == str(
+        readable
+    )
+
+
+def seed_build(slug_root, built, entry_id="7f03b2d1", last_used=None):
+    """Make a build directory with its manifest, as a build leaves it."""
+    build_root = os.path.join(slug_root, built)
+    os.makedirs(build_root, exist_ok=True)
+    manifest = build_manifest.BuildManifest(id=entry_id, built=built)
+    if last_used is not None:
+        manifest.last_used_at = last_used
+    manifest.write_to_root(build_root)
+    return build_root
+
+
+def test_a_scan_reads_the_slugs_and_the_builds_under_a_root(tmp_path):
+    manager, cached = make_installed_tool(tmp_path)
+    slug_root = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d")
+    build_manifest.SlugManifest.create(make_slug()).write_to_root(slug_root)
+    seed_build(slug_root, "c02d5f88")
+    seed_build(slug_root, "9e71b04a")
+
+    slugs = manager.scan_slugs(cached)
+
+    assert [slug.path for slug in slugs] == [slug_root]
+    assert slugs[0].is_identified
+    assert BuildSlug.from_dict(slugs[0].slug) == make_slug()
+    assert [build.name for build in slugs[0].builds] == ["9e71b04a", "c02d5f88"]
+    assert all(build.is_identified for build in slugs[0].builds)
+
+
+def test_a_scan_skips_the_fetched_source(tmp_path):
+    # `source/` holds the resource's content, not a configuration built from it.
+    manager, cached = make_installed_tool(tmp_path)
+    os.makedirs(cache_configuration.source_path(cached.path), exist_ok=True)
+
+    assert manager.scan_slugs(cached) == []
+
+
+def test_a_level_without_a_manifest_is_unidentified(tmp_path):
+    manager, cached = make_installed_tool(tmp_path)
+    slug_root = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d")
+    os.makedirs(os.path.join(slug_root, "c02d5f88"), exist_ok=True)
+
+    slug = manager.scan_slugs(cached)[0]
+
+    assert not slug.is_identified
+    assert [build.is_identified for build in slug.builds] == [False]
+
+
+def test_a_level_still_being_written_is_unidentified_whatever_it_contains(tmp_path):
+    # The manifest inside a staging directory describes what was being built, not
+    # what is there, so the name settles it.
+    manager, cached = make_installed_tool(tmp_path)
+    staging = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d.tmp")
+    build_manifest.SlugManifest.create(make_slug()).write_to_root(staging)
+    seed_build(staging, "c02d5f88.tmp")
+
+    slug = manager.scan_slugs(cached)[0]
+
+    assert not slug.is_identified
+    assert [build.is_identified for build in slug.builds] == [False]
+
+
+def test_a_level_in_a_read_only_cache_is_not_removed(tmp_path):
+    manager, cached = make_installed_tool(tmp_path)
+    slug_root = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d")
+    seed_build(slug_root, "c02d5f88")
+    slug = cache_manager.CachedSlug(
+        path=slug_root, cache_root=cached.cache_root, is_read_only=True
+    )
+
+    removed, skipped = cache_manager.CacheManager.remove_levels([slug])
+
+    assert (removed, skipped) == ([], [slug])
+    assert os.path.isdir(slug_root)
+
+
+def test_removing_a_slug_leaves_the_resource_over_it(tmp_path):
+    manager, cached = make_installed_tool(tmp_path)
+    slug_root = os.path.join(cached.path, "linux~x86_64~gcc-15.2.0~sh~d~st~d")
+    seed_build(slug_root, "c02d5f88")
+    slug = cache_manager.CachedSlug(
+        path=slug_root, cache_root=cached.cache_root, is_read_only=False
+    )
+
+    removed, _ = cache_manager.CacheManager.remove_levels([slug])
+
+    assert removed == [slug]
+    assert not os.path.exists(slug_root)
+    # The resource itself is untouched, because a dead build is not a dead
+    # source.
+    assert os.path.isdir(cached.path)

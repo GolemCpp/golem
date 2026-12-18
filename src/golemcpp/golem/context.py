@@ -13,6 +13,7 @@ import stat
 import string
 import copy
 import enum
+from dataclasses import dataclass
 from dataclasses import replace
 
 from datetime import datetime
@@ -25,7 +26,9 @@ from waflib.Tools import msvc
 
 from golemcpp.golem.module import Module
 from golemcpp.golem.cache_configuration import get_cache_configuration
+from golemcpp.golem import build_manifest
 from golemcpp.golem import cache_configuration
+from golemcpp.golem import resource_manifest
 from golemcpp.golem.configuration import Configuration
 from golemcpp.golem.cache_manager import get_cache_manager
 from golemcpp.golem.tool_manager import get_tool_manager
@@ -75,6 +78,25 @@ from golemcpp.golem.package_dmg import package_dmg
 # What a build exports, and where the export writes it before it is complete.
 EXPORTS_DIRNAME = "exports"
 PENDING_EXPORTS_DIRNAME = "exports.pending"
+
+
+@dataclass(frozen=True)
+class BuildReadiness:
+    """
+    Combines the build state of a dependency in cache, with what the current command
+    wants, to guard and decide what should be done and if it can be done.
+    """
+
+    # Content of the export manifest (see ExportManifest).
+    manifest: object = None
+    # What's missing from the export manifest that the current request needs.
+    missing_from_manifest: object = None
+    # Any missing file (e.g. ExportManifest, ExportedConfiguration)
+    missing: str = None
+    # Any artifact the exported configuration promises and that couldn't be found.
+    missing_artifacts: list = None
+    # Whether a build command is running and if missing artifacts require a build.
+    needs_building: bool = False
 
 
 class Phase(enum.Enum):
@@ -729,6 +751,9 @@ class Context:
     def write_asked_record(self, dep, build_location):
         """
         Write under a dependency's build directory what it is asked.
+
+        The build and slug manifests are written last, the build's before the
+        slug's, so a slug is never stamped older than what it holds.
         """
         entry_id = self.make_requested_build_for(dep).id
         asked = os.path.join(build_location, "golem", "asked")
@@ -737,6 +762,25 @@ class Context:
         Lockfile(locks=[below]).write(os.path.join(asked, lockfile.LOCK_FILENAME))
         self.get_overrides_record().narrow(below.entries.keys()).write(
             os.path.join(asked, overrides_record.OVERRIDES_RECORD_FILENAME)
+        )
+
+        build_manifest.BuildManifest.create(self.lock.entries[entry_id]).write_to_root(
+            build_location
+        )
+        self.write_slug_manifest(dep)
+
+    def write_slug_manifest(self, dep):
+        """
+        Write what the builds under a dependency's slug are configured for.
+
+        Whoever first needs the directory writes it.
+        """
+        slug_location = self.get_dep_slug_location(dep)
+        if build_manifest.SlugManifest.read_from_root(slug_location) is not None:
+            return
+
+        build_manifest.SlugManifest.create(self.make_build_slug(dep)).write_to_root(
+            slug_location
         )
 
     def get_project_dir(self):
@@ -1954,7 +1998,30 @@ class Context:
 
         manager = get_dependency_manager(self.cache_configuration)
         for dependency in self.project.deps:
-            manager.update_cached_resource(dependency)
+            cached_resource = manager.update_cached_resource(dependency)
+            self.touch_what_a_dependency_uses(dependency, cached_resource)
+
+    def touch_what_a_dependency_uses(self, dep, cached_resource):
+        """
+        Record that this project used a dependency, at every level naming it.
+
+        This touches the build, then the slug, then the resource, in the same call
+        and in that order. Therefore a resource is never older than the slug, and a
+        slug is never older than its builds. A stale at a certain level then means
+        every build under it is stale too.
+
+        A read-only location records nothing.
+        """
+        if cached_resource.is_read_only or self.lock is None:
+            return
+
+        entry = self.lock.entries.get(self.make_requested_build_for(dep).id)
+        if entry is None or not entry.built:
+            return
+
+        build_manifest.BuildManifest.touch(self.get_dep_build_location(dep))
+        build_manifest.SlugManifest.touch(self.get_dep_slug_location(dep))
+        resource_manifest.ResourceManifest.touch(cached_resource.path)
 
     def dep_system(self, context, libs):
         context.env["LIB"] += libs
@@ -2018,12 +2085,6 @@ class Context:
     def make_dependency_path(self, dependency, path):
         return os.path.join(self.get_dep_location(dependency), path)
 
-    def make_dependency_build_path(self, dependency, path):
-        return self.make_dependency_path(
-            dependency=dependency,
-            path=os.path.join(self.build_path(dep=dependency), path),
-        )
-
     def get_dep_artifact_location(self, dependency):
         """
         Get where a dependency's outputs are.
@@ -2049,8 +2110,14 @@ class Context:
                 "Error: run golem resolve first! The lock does not answer {} as "
                 "asked".format(dep.get_display_name())
             )
-        return os.path.join(
-            self.get_dep_location(dep), self.build_path(dep), entry.built
+        return os.path.join(self.get_dep_slug_location(dep), entry.built)
+
+    def get_dep_slug_location(self, dep):
+        """
+        Get where the builds sit for this dependency.
+        """
+        return get_cache_manager(self.cache_configuration).make_slug_directory(
+            self.get_dep_location(dep), self.make_build_slug(dep)
         )
 
     def make_dep_artifact_subpath(self, export, target_name, source_location=None):
@@ -2432,6 +2499,15 @@ class Context:
         return options
 
     def run_dep_command(self, dep, command):
+        """
+        Run golem on a dependency, with its resource root locked throughout.
+        """
+        manager = get_dependency_manager(self.cache_configuration)
+
+        with manager.lock_resource(manager.get_cached_resource(dep)):
+            self.run_dep_invocation(dep, command, manager)
+
+    def run_dep_invocation(self, dep, command, manager):
 
         should_clean_repo = False
         if command == "resolve":
@@ -2448,7 +2524,6 @@ class Context:
                 )
             )
 
-        manager = get_dependency_manager(self.cache_configuration)
         repo_path = manager.install(dep, refresh=should_clean_repo).source_path
         self.record_dependency_recipe(dep, repo_path)
 
@@ -2931,6 +3006,51 @@ class Context:
         cached_dep = self.get_dep_cached_resource(dep)
 
         # Ensuring ahead of the sub-invocation if something is missing.
+        readiness = self.read_build_readiness(dep, command)
+
+        if readiness.missing and not readiness.needs_building:
+            # Tell the user what's missing.
+            if readiness.missing_from_manifest is not None:
+                self.refuse_what_the_manifest_is_missing(
+                    dep, readiness.manifest, readiness.missing_from_manifest
+                )
+            raise RuntimeError(
+                "Error: run golem resolve first! Can't find {}".format(
+                    readiness.missing
+                )
+            )
+
+        if readiness.needs_building:
+            if readiness.missing_artifacts:
+                Logs.warn(
+                    "Missing artifacts: {} requires {}".format(
+                        dep.get_display_name(), readiness.missing_artifacts
+                    )
+                )
+            if cached_dep.is_read_only:
+                raise RuntimeError(
+                    "Cannot find artifacts {} for {} from the read-only cache location {}".format(
+                        readiness.missing_artifacts,
+                        dep.get_display_name(),
+                        cached_dep.cache_root,
+                    )
+                )
+
+            manager = get_dependency_manager(self.cache_configuration)
+            with manager.lock_resource(cached_dep):
+                # Read again now that the root is locked: another golem may have
+                # built what this one waited for, and then there is nothing to do
+                # but read it.
+                if self.read_build_readiness(dep, command).needs_building:
+                    self.write_asked_record(dep, self.get_dep_build_location(dep))
+                    self.run_dep_command(dep, command)
+
+        self.use_dep(config, dep)
+
+    def read_build_readiness(self, dep, command):
+        """
+        Read how ready a dependency's build directory is for the request at hand.
+        """
         manifest = self.read_dep_export_manifest(dep)
         missing_from_manifest = self.find_what_the_manifest_is_missing(dep, manifest)
 
@@ -2965,37 +3085,14 @@ class Context:
         if dep.is_non_git_directory():
             are_artifacts_availables = False
 
-        is_building = command == "build" and (
-            not are_headers_available or not are_artifacts_availables
+        return BuildReadiness(
+            manifest=manifest,
+            missing_from_manifest=missing_from_manifest,
+            missing=missing,
+            missing_artifacts=missing_artifacts,
+            needs_building=command == "build"
+            and (not are_headers_available or not are_artifacts_availables),
         )
-
-        if missing and not is_building:
-            # Tell the user what's missing.
-            if missing_from_manifest is not None:
-                self.refuse_what_the_manifest_is_missing(
-                    dep, manifest, missing_from_manifest
-                )
-            raise RuntimeError(
-                "Error: run golem resolve first! Can't find {}".format(missing)
-            )
-
-        if is_building:
-            if missing_artifacts:
-                Logs.warn(
-                    "Missing artifacts: {} requires {}".format(
-                        dep.get_display_name(), missing_artifacts
-                    )
-                )
-            if cached_dep.is_read_only:
-                raise RuntimeError(
-                    "Cannot find artifacts {} for {} from the read-only cache location {}".format(
-                        missing_artifacts, dep.get_display_name(), cached_dep.cache_root
-                    )
-                )
-            self.write_asked_record(dep, self.get_dep_build_location(dep))
-            self.run_dep_command(dep, command)
-
-        self.use_dep(config, dep)
 
     def resolve_dependency(self, dep):
         """
@@ -5121,20 +5218,21 @@ class Context:
         if self.context.options.force_version:
             self.version.force_version(self.context.options.force_version)
 
-    def build_path(self, dep=None):
-        return str(
-            build_slug.BuildSlug(
-                osystem=self.osname(),
-                arch=self.get_arch(),
-                # CXX_NAME with CC_VERSION reads mismatched
-                # and is not: waf's C++ tools write
-                # CC_VERSION too, and compiler_cxx loads last.
-                compiler=self.compiler(),
-                runtime_link=self.runtime_link(dep),
-                runtime_variant=self.runtime_variant(dep),
-                link=self.link(dep),
-                variant=self.variant(dep),
-            )
+    def make_build_slug(self, dep=None):
+        """
+        Make what a build is configured for, as one value.
+        """
+        return build_slug.BuildSlug(
+            osystem=self.osname(),
+            arch=self.get_arch(),
+            # CXX_NAME with CC_VERSION reads mismatched
+            # and is not: waf's C++ tools write
+            # CC_VERSION too, and compiler_cxx loads last.
+            compiler=self.compiler(),
+            runtime_link=self.runtime_link(dep),
+            runtime_variant=self.runtime_variant(dep),
+            link=self.link(dep),
+            variant=self.variant(dep),
         )
 
     def gather_dependency_references(self):
@@ -6234,7 +6332,23 @@ class Context:
         if not os.path.isdir(complete):
             os.rename(pending, complete)
             return
-        shutil.copytree(pending, complete, dirs_exist_ok=True)
+
+        # The export manifest holds the list of the exported configurations.
+        # Therefore, it must be copied last to avoid advertising for a content that
+        # isn't copied yet. And doing so, avoids an inconsistent state on crash.
+        manifest_name = self.make_dep_manifest_subpath()
+        shutil.copytree(
+            pending,
+            complete,
+            dirs_exist_ok=True,
+            ignore=lambda directory, names: (
+                [manifest_name] if directory == pending else []
+            ),
+        )
+        shutil.copy2(
+            os.path.join(pending, manifest_name),
+            os.path.join(complete, manifest_name),
+        )
         helpers.remove_tree(pending)
 
     def make_export_manifest(self):

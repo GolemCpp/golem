@@ -39,9 +39,15 @@ WAIT_TIMEOUT_SECONDS = 30 * 60
 # How often to ask again while waiting.
 POLL_SECONDS = 0.5
 
+# Dictionary of the recursion counters keyed by the path of the lock file this
+# process took using flock.
+# E.g. A source in cache can be locked a first time to guard the access in general,
+# and then it can be locked a second time because the command wants to work it.
+LOCKED_HERE = {}
+
 
 def try_lock(handle) -> bool:
-    """Whether this process now holds the lock. False when somebody else does."""
+    """Whether this process now has the lock. False when somebody else does."""
     try:
         if fcntl is not None:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -63,18 +69,28 @@ def unlock(handle) -> None:
 
 
 @contextmanager
-def held(path, timeout=WAIT_TIMEOUT_SECONDS):
+def locked_once_free(path, timeout=WAIT_TIMEOUT_SECONDS):
     """
-    The lock at `path`, held for the block.
+    Lock `path` for the block, waiting for whoever has it first.
 
-    Waits for whoever has it, saying so once rather than looking hung, and gives
-    up naming the path: waiting this long is a golem that will not finish rather
-    than one that is slow.
+    Logs the waiting, and can recurse lock (see LOCKED_HERE).
+
+    Pass None to `timeout` to wait forever.
     """
+    path = os.path.abspath(path)
+
+    if LOCKED_HERE.get(path):
+        LOCKED_HERE[path] += 1
+        try:
+            yield path
+        finally:
+            LOCKED_HERE[path] -= 1
+        return
+
     os.makedirs(os.path.dirname(path), exist_ok=True)
 
     with open(path, "a+") as handle:
-        give_up_at = time.monotonic() + timeout
+        give_up_at = None if timeout is None else time.monotonic() + timeout
         announced = False
 
         while not try_lock(handle):
@@ -82,7 +98,7 @@ def held(path, timeout=WAIT_TIMEOUT_SECONDS):
                 print("Waiting for another golem to be done with {}".format(path))
                 announced = True
 
-            if time.monotonic() >= give_up_at:
+            if give_up_at is not None and time.monotonic() >= give_up_at:
                 raise RuntimeError(
                     "Gave up after {}s waiting for another golem to be done with "
                     "{}. Nothing was changed there.".format(timeout, path)
@@ -90,7 +106,9 @@ def held(path, timeout=WAIT_TIMEOUT_SECONDS):
 
             time.sleep(POLL_SECONDS)
 
+        LOCKED_HERE[path] = 1
         try:
             yield path
         finally:
+            del LOCKED_HERE[path]
             unlock(handle)

@@ -13,6 +13,7 @@ So the name is *parseable*, and that is enforced rather than hoped for: a value
 that would render an unreadable name is refused at construction.
 """
 
+import json
 from dataclasses import dataclass, fields
 
 # Legal in a filename on every platform Golem targets.
@@ -104,6 +105,21 @@ class BuildSlug:
             )
             for field in fields(self)
         )
+
+    def to_dict(self) -> dict:
+        """Record every field a slug names, each under its own name."""
+        return {field.name: getattr(self, field.name) for field in fields(self)}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "BuildSlug":
+        """Read a slug from the fields it names."""
+        return cls(**{field.name: data.get(field.name, "") for field in fields(cls)})
+
+    def canonical(self) -> str:
+        """
+        Render a slug's fields for a digest to be taken of them.
+        """
+        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
 
     @staticmethod
     def parse(name):

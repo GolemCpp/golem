@@ -98,7 +98,7 @@ class RequestedBuild:
 
         Derived from the request, it identifies dependencies in a lock by what's asked.
         """
-        return safe_part.digest(self.canonical())
+        return safe_part.digest(self.canonical(), lock_built_digest.LOCK_DIGEST_LENGTH)
 
     @property
     def resolution_key(self) -> tuple:

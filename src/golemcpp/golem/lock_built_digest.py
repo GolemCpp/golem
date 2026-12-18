@@ -19,6 +19,9 @@ from golemcpp.golem import safe_part
 # The field a record declares to exempt certain fields from the `built` digest.
 NOT_IN_BUILT = "not_in_built"
 
+# Length of the digests in a lock (e.g. `id`, `built`). Specific to the lock format.
+LOCK_DIGEST_LENGTH = 8
+
 
 def drop_not_in_built(recorded):
     """
@@ -59,4 +62,6 @@ def digest_record(recorded: dict) -> str:
     """
     readable = drop_not_in_built(recorded)
 
-    return safe_part.digest(json.dumps(readable, sort_keys=True, separators=(",", ":")))
+    return safe_part.digest(
+        json.dumps(readable, sort_keys=True, separators=(",", ":")), LOCK_DIGEST_LENGTH
+    )
