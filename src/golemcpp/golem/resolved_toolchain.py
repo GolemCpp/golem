@@ -28,7 +28,7 @@ def parse_compiler(value):
 
     The split is on the last `-`, since `clang-cl-17.0.1` has two.
 
-    The version is returned the way waf's `CC_VERSION` holds it, a tuple of strings.
+    The version is returned the way `GOLEM_CC_VERSION` holds it, a tuple of strings.
     """
     name, separator, version = value.rpartition("-")
     if not separator or not name or not version:
@@ -89,19 +89,24 @@ class ResolvedToolchain:
         - the compiler waf probed into the env
         - the arch settled against it
         """
-        return cls(compiler=env.CXX_NAME + "-" + ".".join(env.CC_VERSION), arch=arch)
+        return cls(
+            compiler=env.CXX_NAME + "-" + ".".join(env.GOLEM_CC_VERSION), arch=arch
+        )
 
     def environment(self):
         """
         The `ConfigSet` a resolve reads the compiler from.
 
-        `CXX_NAME` and `CC_VERSION` are all what the condition evaluations and the
-        build profile read.
+        `CXX_NAME` and `GOLEM_CC_VERSION` are all what the condition evaluations
+        and the build profile read.
+
+        waf's own `CC_VERSION` and `MSVC_VERSION` stay empty, nothing in a resolve
+        compiles anything.
         """
         name, version = parse_compiler(self.compiler)
         env = ConfigSet()
         env.CXX_NAME = name
-        env.CC_VERSION = version
+        env.GOLEM_CC_VERSION = version
         return env
 
     def disagreements(self, other):

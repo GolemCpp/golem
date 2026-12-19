@@ -52,6 +52,7 @@ from golemcpp.golem.resource_manager import make_revision_part
 from golemcpp.golem.dependency_manager import DependencyManager
 from golemcpp.golem.resource_manifest import ResourceKind
 from golemcpp.golem.resource_manifest import ResourceManifest
+from waflib.ConfigSet import ConfigSet
 from support import resolved_dependency
 from support import absolute_path, make_cache_configuration
 
@@ -65,6 +66,14 @@ class AttrDict(dict):
 
     def __setattr__(self, name, value):
         self[name] = value
+
+
+def make_env(**fields):
+    """Make the env waf hands a configure, holding the fields given."""
+    env = ConfigSet()
+    for name, value in fields.items():
+        env[name] = value
+    return env
 
 
 def make_configure_context(project_qt=True, project_qtdir=""):
@@ -94,8 +103,10 @@ def make_configure_context(project_qt=True, project_qtdir=""):
         want_qt6=False,
         # The compiler load is stubbed out, so nothing can be run for a
         # triple. waf's own record of what its detection found stands in,
-        # which is how the MSVC path answers for real.
-        env=SimpleNamespace(CXX_NAME="msvc", DEST_CPU="x64"),
+        # which is how the MSVC path answers for real. A ConfigSet rather than a
+        # namespace, since a field waf never wrote reads empty there and raises
+        # here.
+        env=make_env(CXX_NAME="msvc", DEST_CPU="x64"),
         setenv=lambda _: None,
         load=lambda _: None,
         msg=lambda label, value: None,
@@ -294,23 +305,15 @@ def make_runtime_context(
             vscode=False,
             clangd=False,
         ),
-        env=SimpleNamespace(
-            DEFINES=[],
-            CXXFLAGS=[],
-            CFLAGS=[],
-            LINKFLAGS=[],
-            ARFLAGS=[],
-            ISYSTEMS=[],
-            DEST_CPU="",
-            CXX=["g++"],
-        ),
+        # What a configure leaves behind, so the compiler is composed by the
+        # code under test rather than stubbed.
+        env=make_env(CXX_NAME="msvc", GOLEM_CC_VERSION=("14", "4"), CXX=["g++"]),
     )
     context.is_windows = lambda: True
     # get_arch is deliberately not stubbed: it reads options.arch through the
     # target, which is the path under test. osname still is, because the target
     # takes its OS from the host and these cases are about Windows.
     context.osname = lambda: "windows"
-    context.compiler = lambda: "msvc-19.44"
     context.is_msvc_like = lambda: True
     return context
 
@@ -332,7 +335,7 @@ def test_runtime_link_requires_normalized_dependency():
 def test_restore_options_env_upgrades_legacy_runtime_option():
     context = make_runtime_context()
     context.context.env = SimpleNamespace(
-        OPTIONS=json.dumps(
+        GOLEM_OPTIONS=json.dumps(
             {
                 "runtime": "static",
                 "targets": "",
@@ -351,15 +354,26 @@ def test_restore_options_env_upgrades_legacy_runtime_option():
     assert "runtime_variant" in restored
 
 
+def test_a_configure_that_persisted_no_options_is_refused_by_name():
+    # A build directory configured by an earlier golem, which wrote the field
+    # under another name. Diagnosed rather than left to fail inside json.loads.
+    context = make_runtime_context()
+    stale = make_env(OPTIONS=json.dumps({"variant": "debug"}))
+
+    with pytest.raises(RuntimeError, match="golem configure"):
+        context.restore_options_env(stale)
+
+
 def test_the_build_profile_carries_runtime_variant_on_every_platform():
     # It used to appear on Windows alone. Dropping it elsewhere would let two
     # artifacts built against different CRTs share a directory.
     windows = make_runtime_context(runtime_variant="release")
-    assert str(windows.make_build_profile()) == "windows~x86_64~msvc-19.44~sh~r~sh~d"
+    assert str(windows.make_build_profile()) == "windows~x86_64~msvc-14.4~sh~r~sh~d"
 
     linux = make_runtime_context(runtime_variant="release")
     linux.osname = lambda: "linux"
-    linux.compiler = lambda: "gcc-13.4.0"
+    linux.context.env.CXX_NAME = "gcc"
+    linux.context.env.GOLEM_CC_VERSION = ("13", "4", "0")
     assert str(linux.make_build_profile()) == "linux~x86_64~gcc-13.4.0~sh~r~sh~d"
 
 
@@ -367,9 +381,7 @@ def test_the_build_profile_names_the_architecture_rather_than_a_word_size():
     # The Windows branch read '64' if x86_64 else '32', so aarch64 and i686
     # produced one directory for two incompatible builds.
     arm = make_runtime_context(arch="aarch64")
-    arm.compiler = lambda: "msvc-19.44"
     x86 = make_runtime_context(arch="i686")
-    x86.compiler = lambda: "msvc-19.44"
 
     assert arm.make_build_profile() != x86.make_build_profile()
     assert arm.make_build_profile().arch == "aarch64"
@@ -387,7 +399,7 @@ def test_a_dependency_gets_its_own_build_profile():
         variant=["release"],
     )
 
-    assert str(context.make_build_profile(dep)) == "windows~x86_64~msvc-19.44~st~r~st~r"
+    assert str(context.make_build_profile(dep)) == "windows~x86_64~msvc-14.4~st~r~st~r"
 
 
 # The remote a project is exported under, which names the `conf` subtree its
@@ -652,7 +664,7 @@ def test_an_absent_arch_leaves_the_msvc_search_alone():
 def test_restore_normalizes_both_the_request_and_the_resolved_identity():
     context = make_runtime_context()
     context.context.env = SimpleNamespace(
-        OPTIONS=json.dumps(
+        GOLEM_OPTIONS=json.dumps(
             {
                 "arch": "x64",
                 "resolved_arch": "amd64",
@@ -678,7 +690,7 @@ def test_an_env_with_no_resolved_identity_is_not_given_one():
     # architecture reaching a build profile.
     context = make_runtime_context()
     context.context.env = SimpleNamespace(
-        OPTIONS=json.dumps(
+        GOLEM_OPTIONS=json.dumps(
             {
                 "arch": "x64",
                 "targets": "",
@@ -2555,13 +2567,46 @@ def test_a_resolve_told_its_compiler_reads_no_c4che(tmp_path):
     assert not (tmp_path / "c4che").exists()
 
 
-def test_a_resolve_told_nothing_reads_the_c4che_its_configure_wrote(tmp_path):
-    from waflib.ConfigSet import ConfigSet
+def make_context_over_an_env(**fields):
+    """Make a context reading the env waf's compiler load leaves behind."""
+    context = Context.__new__(Context)
+    context.context = SimpleNamespace(env=make_env(**fields))
+    return context
 
+
+def test_a_configure_reads_the_compiler_version_msvc_keeps_elsewhere():
+    # waf fills CC_VERSION for gcc, clang and icc, and never for msvc, which
+    # records its toolset version under MSVC_VERSION. Without the one field
+    # Golem reads, Windows reads `msvc-`, every name derived from the compiler
+    # loses its version, and a child refuses the toolchain its parent hands down.
+    context = make_context_over_an_env(CXX_NAME="msvc", MSVC_VERSION=14.4)
+
+    context.settle_compiler_version()
+
+    assert context.compiler() == "msvc-14.4"
+    assert context.compiler_version() == "14.4"
+    # waf's field is left as waf left it.
+    assert context.context.env.CC_VERSION == []
+
+
+def test_the_compiler_version_waf_found_itself_is_the_one_read():
+    # Both fields are set here, which no toolchain does, to pin which one wins.
+    context = make_context_over_an_env(
+        CXX_NAME="gcc", CC_VERSION=("15", "2", "0"), MSVC_VERSION=14.4
+    )
+
+    context.settle_compiler_version()
+
+    assert context.compiler() == "gcc-15.2.0"
+
+
+def test_a_resolve_told_nothing_reads_the_c4che_its_configure_wrote(tmp_path):
     configured = ConfigSet()
     configured.CXX_NAME = "clang"
+    # Both, as a configure leaves them: waf's own and the one Golem fills from it.
     configured.CC_VERSION = ("17", "0", "1")
-    configured.OPTIONS = json.dumps(
+    configured.GOLEM_CC_VERSION = ("17", "0", "1")
+    configured.GOLEM_OPTIONS = json.dumps(
         {
             "resolved_arch": "aarch64",
             "runtime_link": "shared",
@@ -2590,8 +2635,6 @@ def test_a_resolve_before_any_configure_is_refused_by_name(tmp_path):
 
 
 def write_configured_environment(tmp_path):
-    from waflib.ConfigSet import ConfigSet
-
     (tmp_path / "c4che").mkdir()
     ConfigSet().store(str(tmp_path / "c4che" / "main_cache.py"))
 

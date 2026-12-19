@@ -80,7 +80,9 @@ def test_the_environment_holds_the_compiler_and_nothing_else():
     env = ResolvedToolchain(compiler="gcc-15.2.0", arch="x86_64").environment()
 
     assert env.CXX_NAME == "gcc"
-    assert env.CC_VERSION == ("15", "2", "0")
+    assert env.GOLEM_CC_VERSION == ("15", "2", "0")
+    # waf's own field stays as waf left it, which here is empty.
+    assert env.CC_VERSION == []
     assert env.CXX == []
     assert env.DEFINES == []
 

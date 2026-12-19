@@ -1152,13 +1152,30 @@ class Context:
         return self.target_platform().osystem
 
     def compiler(self):
-        return self.context.env.CXX_NAME + "-" + ".".join(self.context.env.CC_VERSION)
+        return self.compiler_name() + "-" + self.compiler_version()
 
     def compiler_name(self):
         return self.context.env.CXX_NAME
 
     def compiler_version(self):
-        return ".".join(self.context.env.CC_VERSION)
+        return ".".join(self.context.env.GOLEM_CC_VERSION)
+
+    def settle_compiler_version(self):
+        """
+        Record the compiler version under a single field.
+
+        waf fills the compiler version in two places:
+        - `CC_VERSION` for gcc, clang and icc
+        - `MSVC_VERSION` for msvc
+
+        `GOLEM_CC_VERSION` contains either one or the other.
+        """
+        if self.context.env.CC_VERSION:
+            self.context.env.GOLEM_CC_VERSION = tuple(self.context.env.CC_VERSION)
+        elif self.context.env.MSVC_VERSION:
+            self.context.env.GOLEM_CC_VERSION = tuple(
+                str(self.context.env.MSVC_VERSION).split(".")
+            )
 
     def is_msvc_like(self):
         return self.compiler_name() == "msvc" or self.compiler_name() == "clang-cl"
@@ -4881,11 +4898,17 @@ class Context:
                 )
 
     def save_options(self):
-        self.context.env.OPTIONS = json.dumps(self.context.options.__dict__)
+        self.context.env.GOLEM_OPTIONS = json.dumps(self.context.options.__dict__)
 
     def restore_options_env(self, env):
+        if not env.GOLEM_OPTIONS:
+            raise RuntimeError(
+                "This build directory holds no options from a configure.\n"
+                "Hint: an earlier golem may have written them under another "
+                "name. Run golem configure again."
+            )
 
-        options = json.loads(env.OPTIONS)
+        options = json.loads(env.GOLEM_OPTIONS)
 
         # Backwards compatibility with old versions where runtime_link option was not available
         if "runtime_link" not in options and "runtime" in options:
@@ -5158,6 +5181,7 @@ class Context:
         if self.is_windows():
             self.context.env.MSVC_TARGETS = self.msvc_target_preference()
         self.context.load(["compiler_c", "compiler_cxx"])
+        self.settle_compiler_version()
         # What the parent found, read before the probe below settles this.
         told = resolved_toolchain.ResolvedToolchain.from_options(self.context.options)
         self.context.options.resolved_arch = target_resolver.TargetResolver(
@@ -5230,9 +5254,6 @@ class Context:
         return build_profile.BuildProfile(
             osystem=self.osname(),
             arch=self.get_arch(),
-            # CXX_NAME with CC_VERSION reads mismatched
-            # and is not: waf's C++ tools write
-            # CC_VERSION too, and compiler_cxx loads last.
             compiler=self.compiler(),
             runtime_link=self.runtime_link(dep),
             runtime_variant=self.runtime_variant(dep),
