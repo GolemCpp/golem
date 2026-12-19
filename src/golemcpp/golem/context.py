@@ -1167,7 +1167,7 @@ class Context:
         waf fills the compiler version in two places:
         - `CC_VERSION` for gcc, clang and icc
         - `MSVC_VERSION` for msvc
-        
+
         `GOLEM_CC_VERSION` contains either one or the other.
         """
         if self.context.env.CC_VERSION:
@@ -4897,13 +4897,18 @@ class Context:
                     "Error when running CMake command: " + " ".join(cmake_command)
                 )
 
-    # TODO: `OPTIONS` is golem's own field, it should carry a golem prefix.
     def save_options(self):
-        self.context.env.OPTIONS = json.dumps(self.context.options.__dict__)
+        self.context.env.GOLEM_OPTIONS = json.dumps(self.context.options.__dict__)
 
     def restore_options_env(self, env):
+        if not env.GOLEM_OPTIONS:
+            raise RuntimeError(
+                "This build directory holds no options from a configure.\n"
+                "Hint: an earlier golem may have written them under another "
+                "name. Run golem configure again."
+            )
 
-        options = json.loads(env.OPTIONS)
+        options = json.loads(env.GOLEM_OPTIONS)
 
         # Backwards compatibility with old versions where runtime_link option was not available
         if "runtime_link" not in options and "runtime" in options:

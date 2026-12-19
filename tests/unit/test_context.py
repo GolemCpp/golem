@@ -335,7 +335,7 @@ def test_runtime_link_requires_normalized_dependency():
 def test_restore_options_env_upgrades_legacy_runtime_option():
     context = make_runtime_context()
     context.context.env = SimpleNamespace(
-        OPTIONS=json.dumps(
+        GOLEM_OPTIONS=json.dumps(
             {
                 "runtime": "static",
                 "targets": "",
@@ -352,6 +352,16 @@ def test_restore_options_env_upgrades_legacy_runtime_option():
 
     assert restored["runtime_link"] == "static"
     assert "runtime_variant" in restored
+
+
+def test_a_configure_that_persisted_no_options_is_refused_by_name():
+    # A build directory configured by an earlier golem, which wrote the field
+    # under another name. Diagnosed rather than left to fail inside json.loads.
+    context = make_runtime_context()
+    stale = make_env(OPTIONS=json.dumps({"variant": "debug"}))
+
+    with pytest.raises(RuntimeError, match="golem configure"):
+        context.restore_options_env(stale)
 
 
 def test_the_build_profile_carries_runtime_variant_on_every_platform():
@@ -654,7 +664,7 @@ def test_an_absent_arch_leaves_the_msvc_search_alone():
 def test_restore_normalizes_both_the_request_and_the_resolved_identity():
     context = make_runtime_context()
     context.context.env = SimpleNamespace(
-        OPTIONS=json.dumps(
+        GOLEM_OPTIONS=json.dumps(
             {
                 "arch": "x64",
                 "resolved_arch": "amd64",
@@ -680,7 +690,7 @@ def test_an_env_with_no_resolved_identity_is_not_given_one():
     # architecture reaching a build profile.
     context = make_runtime_context()
     context.context.env = SimpleNamespace(
-        OPTIONS=json.dumps(
+        GOLEM_OPTIONS=json.dumps(
             {
                 "arch": "x64",
                 "targets": "",
@@ -2596,7 +2606,7 @@ def test_a_resolve_told_nothing_reads_the_c4che_its_configure_wrote(tmp_path):
     # Both, as a configure leaves them: waf's own and the one Golem fills from it.
     configured.CC_VERSION = ("17", "0", "1")
     configured.GOLEM_CC_VERSION = ("17", "0", "1")
-    configured.OPTIONS = json.dumps(
+    configured.GOLEM_OPTIONS = json.dumps(
         {
             "resolved_arch": "aarch64",
             "runtime_link": "shared",

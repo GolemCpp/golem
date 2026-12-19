@@ -235,7 +235,7 @@ def get_persisted_configure_options(build_dir):
     try:
         env = ConfigSet()
         env.load(c4che_path)
-        options_json = getattr(env, "OPTIONS", None)
+        options_json = getattr(env, "GOLEM_OPTIONS", None)
         if not options_json:
             return None
         return json.loads(options_json)
