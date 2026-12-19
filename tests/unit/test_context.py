@@ -305,23 +305,15 @@ def make_runtime_context(
             vscode=False,
             clangd=False,
         ),
-        env=SimpleNamespace(
-            DEFINES=[],
-            CXXFLAGS=[],
-            CFLAGS=[],
-            LINKFLAGS=[],
-            ARFLAGS=[],
-            ISYSTEMS=[],
-            DEST_CPU="",
-            CXX=["g++"],
-        ),
+        # What a configure leaves behind, so the compiler is composed by the
+        # code under test rather than stubbed.
+        env=make_env(CXX_NAME="msvc", GOLEM_CC_VERSION=("14", "4"), CXX=["g++"]),
     )
     context.is_windows = lambda: True
     # get_arch is deliberately not stubbed: it reads options.arch through the
     # target, which is the path under test. osname still is, because the target
     # takes its OS from the host and these cases are about Windows.
     context.osname = lambda: "windows"
-    context.compiler = lambda: "msvc-19.44"
     context.is_msvc_like = lambda: True
     return context
 
@@ -366,11 +358,12 @@ def test_the_build_profile_carries_runtime_variant_on_every_platform():
     # It used to appear on Windows alone. Dropping it elsewhere would let two
     # artifacts built against different CRTs share a directory.
     windows = make_runtime_context(runtime_variant="release")
-    assert str(windows.make_build_profile()) == "windows~x86_64~msvc-19.44~sh~r~sh~d"
+    assert str(windows.make_build_profile()) == "windows~x86_64~msvc-14.4~sh~r~sh~d"
 
     linux = make_runtime_context(runtime_variant="release")
     linux.osname = lambda: "linux"
-    linux.compiler = lambda: "gcc-13.4.0"
+    linux.context.env.CXX_NAME = "gcc"
+    linux.context.env.GOLEM_CC_VERSION = ("13", "4", "0")
     assert str(linux.make_build_profile()) == "linux~x86_64~gcc-13.4.0~sh~r~sh~d"
 
 
@@ -378,9 +371,7 @@ def test_the_build_profile_names_the_architecture_rather_than_a_word_size():
     # The Windows branch read '64' if x86_64 else '32', so aarch64 and i686
     # produced one directory for two incompatible builds.
     arm = make_runtime_context(arch="aarch64")
-    arm.compiler = lambda: "msvc-19.44"
     x86 = make_runtime_context(arch="i686")
-    x86.compiler = lambda: "msvc-19.44"
 
     assert arm.make_build_profile() != x86.make_build_profile()
     assert arm.make_build_profile().arch == "aarch64"
@@ -398,7 +389,7 @@ def test_a_dependency_gets_its_own_build_profile():
         variant=["release"],
     )
 
-    assert str(context.make_build_profile(dep)) == "windows~x86_64~msvc-19.44~st~r~st~r"
+    assert str(context.make_build_profile(dep)) == "windows~x86_64~msvc-14.4~st~r~st~r"
 
 
 # The remote a project is exported under, which names the `conf` subtree its
