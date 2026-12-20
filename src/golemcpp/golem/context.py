@@ -53,6 +53,7 @@ from golemcpp.golem import target_resolver
 from golemcpp.golem import resolved_toolchain
 from golemcpp.golem import advertisement_store
 from golemcpp.golem import lockfile
+from golemcpp.golem.asked_dependency import AskedDependency
 from golemcpp.golem.lockfile import Lock
 from golemcpp.golem.lockfile import LockEntry
 from golemcpp.golem.lockfile import Lockfile
@@ -342,9 +343,15 @@ class Context:
 
         self.lock = Lock()
         self.overrides_record = overrides_record.OverridesRecord()
-        for dependency in self.list_declared_dependencies():
+        declared = self.list_declared_dependencies()
+        for dependency in declared:
             self.lock.add(self.make_lock_entry(dependency))
-        self.lock.dependencies = tuple(entry.id for entry in self.lock.entries.values())
+        # Two declarations of one source (dependency) asking different targets
+        # are one lock entry and two arrows. Because a build directory is meant to
+        # accumulates the asked targets. There is no build directory per target.
+        self.lock.dependencies = tuple(
+            self.make_asked_dependency(dependency) for dependency in declared
+        )
         self.write_pending_lock()
 
     def settle_declarations(self):
@@ -606,6 +613,14 @@ class Context:
             held.write(self.get_lock_path())
         elif os.path.exists(self.get_lock_path()):
             os.remove(self.get_lock_path())
+
+    def make_asked_dependency(self, dependency) -> AskedDependency:
+        """Make the arrow from what is asked of the dependency."""
+        return AskedDependency(
+            id=self.make_requested_build_for(dependency).id,
+            imports=tuple(dependency.imports),
+            targets=tuple(dependency.targets),
+        )
 
     def make_lock_entry(self, dependency, dependencies=(), conditioned_on=()):
         return LockEntry(

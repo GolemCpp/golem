@@ -287,6 +287,11 @@ def test_advanced_example_resolves_dependencies_builds_and_runs(example_tmp_path
     ]
 
 
+def arrow_ids(arrows):
+    """The entries a lock's arrows point at, in order."""
+    return [asked["id"] for asked in arrows]
+
+
 def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     example_tmp_path,
 ):
@@ -318,7 +323,7 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
 
     # Two declared, four resolved: the formatter and the clock come up through
     # what the logger and the metrics export.
-    assert set(lock["dependencies"]) == {
+    assert set(arrow_ids(lock["dependencies"])) == {
         asked["directory+../sources/logger"],
         asked["directory+../sources/metrics"],
     }
@@ -327,8 +332,10 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     # arrows onto it and one build of it.
     formatter = asked["directory+../formatter"]
     for consumer in ("directory+../sources/logger", "directory+../sources/metrics"):
-        assert entries[asked[consumer]]["dependencies"] == [formatter]
-    assert entries[formatter]["dependencies"] == [asked["directory+../clock"]]
+        assert arrow_ids(entries[asked[consumer]]["dependencies"]) == [formatter]
+    assert arrow_ids(entries[formatter]["dependencies"]) == [
+        asked["directory+../clock"]
+    ]
     assert entries[asked["directory+../clock"]]["dependencies"] == []
 
     # A directory is asked as the project file spells it, and resolves to an
@@ -339,7 +346,7 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     # What the formatter was built against, as a lock of its own under its
     # build directory: the clock, as the formatter asked for it.
     formatter_asked = read_dependency_lock(cache_dir, entries[formatter]["built"])
-    assert formatter_asked["dependencies"] == [asked["directory+../clock"]]
+    assert arrow_ids(formatter_asked["dependencies"]) == [asked["directory+../clock"]]
 
     binary = program_path(project_dir, "hello-lock-debug")
     assert binary.exists()

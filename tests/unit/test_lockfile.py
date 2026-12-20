@@ -5,6 +5,7 @@ import pytest
 
 from golemcpp.golem import lock_built_digest
 from golemcpp.golem import lockfile
+from golemcpp.golem.asked_dependency import AskedDependency
 from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem.dependency_resolution import RecipeLink
 from golemcpp.golem.lockfile import Lock
@@ -28,8 +29,13 @@ def make_entry(name, version="^1.0.0", revision=None, dependencies=(), **request
                 reference="v" + version.lstrip("^~"), revision=revision or name * 4
             ),
         ),
-        dependencies=tuple(dependencies),
+        dependencies=arrows(*dependencies),
     )
+
+
+def arrows(*entry_ids):
+    """Arrows with no imports and no targets."""
+    return tuple(AskedDependency(id=entry_id) for entry_id in entry_ids)
 
 
 def make_values(**changed):
@@ -59,7 +65,7 @@ def make_chain():
     b = make_entry("b", "^1.0.0", dependencies=(c.id,))
     lock = Lock(
         resolved_for={"osystem": "linux", "compiler": "gcc-15.2.0"},
-        dependencies=(b.id,),
+        dependencies=arrows(b.id),
     )
     for entry in (b, c, d_plain, d_flagged):
         lock.add(entry)
@@ -72,7 +78,7 @@ def test_an_entry_writes_its_id_beside_its_request_and_reads_it_back():
     recorded = entry.to_dict()
 
     assert recorded["id"] == entry.request.id
-    assert recorded["dependencies"] == ["7f03b2d1"]
+    assert recorded["dependencies"] == [{"id": "7f03b2d1"}]
     assert "built" not in recorded
     assert "conditioned_on" not in recorded["resolved"]
     assert LockEntry.from_dict(recorded) == entry
@@ -115,12 +121,43 @@ def test_a_lock_matches_a_context_on_the_fields_it_names_alone():
     ]
 
 
+def test_two_arrows_can_point_at_one_entry():
+    # Two declarations of one source asking different targets are one entry and
+    # two arrows, so the asks cannot sit on the entry.
+    d = make_entry("d", "^3.0.0")
+    lock = Lock(
+        dependencies=(
+            AskedDependency(id=d.id, targets=("tools",)),
+            AskedDependency(id=d.id, targets=("samples",)),
+        )
+    )
+    lock.add(d)
+
+    read = Lockfile.from_dict(Lockfile(locks=[lock]).to_dict()).locks[0]
+
+    assert read.dependencies == lock.dependencies
+    assert read.reachable(read.dependencies) == [d.id]
+
+
+def test_the_asks_on_an_arrow_are_not_in_the_entry_digest():
+    asking = make_entry("c", "~2.1")
+    plain = replace(asking, dependencies=arrows("7f03b2d1"))
+    asking = replace(
+        asking,
+        dependencies=(AskedDependency(id="7f03b2d1", targets=("tools",)),),
+    )
+
+    assert lock_built_digest.digest_record(
+        plain.to_dict()
+    ) == lock_built_digest.digest_record(asking.to_dict())
+
+
 def test_a_subtree_lock_is_an_entry_with_its_arrows_followed():
     lock, b, c, d_plain, d_flagged = make_chain()
 
     below_b = lock.subtree(b.id, make_values())
 
-    assert below_b.dependencies == (c.id,)
+    assert below_b.dependencies == arrows(c.id)
     assert set(below_b.entries) == {c.id, d_plain.id, d_flagged.id}
     assert b.id not in below_b.entries
     assert lock.subtree(d_plain.id, make_values()).entries == {}
@@ -256,7 +293,7 @@ def asked_as(location, locator, revision=""):
 
 def built_names_of(*entries):
     """The names the build directories of a lock asking for every entry carry."""
-    lock = Lock(dependencies=tuple(entry.id for entry in entries))
+    lock = Lock(dependencies=arrows(*[entry.id for entry in entries]))
     for entry in entries:
         lock.add(entry)
     lock.settle_built_entries(make_values())
@@ -360,7 +397,7 @@ def test_a_lock_replaces_the_one_of_its_own_context_and_joins_the_others():
     windows = Lock(resolved_for={"osystem": "windows"})
     held.record(linux, {"osystem": "linux", "arch": "x86_64"})
     held.record(windows, {"osystem": "windows", "arch": "x86_64"})
-    again = Lock(resolved_for={"osystem": "linux"}, dependencies=("e41c8a0f",))
+    again = Lock(resolved_for={"osystem": "linux"}, dependencies=arrows("e41c8a0f"))
 
     held.record(again, {"osystem": "linux", "arch": "x86_64"})
 

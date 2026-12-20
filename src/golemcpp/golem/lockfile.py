@@ -11,9 +11,10 @@ A lock contains:
 
 - `resolved_for`: the values every `when(...)` in the tree was evaluated against, and
   only the fields some condition tested.
-- `dependencies`: the root's dependencies as entry ids calculated on what's asked.
+- `dependencies`: the root's dependencies as arrows, each naming an entry and what
+  the root asked of it (`AskedDependency`).
 - `entries`: all the dependencies represented as what's asked (`RequestedBuild`),
-  what's resolved (`BuildResolution`), and what other dependencies they depend on.
+  what's resolved (`BuildResolution`), and the dependencies they depend on.
 
 Three important design decisions:
 
@@ -58,6 +59,7 @@ from dataclasses import replace
 
 from golemcpp.golem import condition
 from golemcpp.golem import lock_built_digest
+from golemcpp.golem.asked_dependency import AskedDependency
 from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem.requested_build import RequestedBuild
 
@@ -72,7 +74,8 @@ LOCK_VERSION = 1
 class LockEntry:
     request: RequestedBuild
     resolved: BuildResolution = field(default_factory=BuildResolution)
-    # The ids of the entries this one asks for, in the order it declared them.
+    # The entries this one asks for, in the order it declared them, each with
+    # what it asked of them (see AskedDependency).
     dependencies: tuple = ()
     # The digest of the record the parent writes under the build directory.
     built: str = ""
@@ -103,7 +106,7 @@ class LockEntry:
         resolved = self.resolved.to_dict()
         if resolved:
             recorded["resolved"] = resolved
-        recorded["dependencies"] = list(self.dependencies)
+        recorded["dependencies"] = [asked.to_dict() for asked in self.dependencies]
         return recorded
 
     @classmethod
@@ -111,7 +114,10 @@ class LockEntry:
         entry = cls(
             request=RequestedBuild.from_dict(data.get("request", {})),
             resolved=BuildResolution.from_dict(data.get("resolved")),
-            dependencies=tuple(data.get("dependencies", ())),
+            dependencies=tuple(
+                AskedDependency.from_dict(asked)
+                for asked in data.get("dependencies", ())
+            ),
             built=data.get("built", ""),
         )
         recorded = data.get("id")
@@ -132,7 +138,7 @@ class Lock:
     # Only the fields some `when(...)` in the tree tested.
     # A field absent here matches any value.
     resolved_for: dict = field(default_factory=dict)
-    # The root's own dependencies.
+    # The root's own dependencies, each with what it asked of them.
     dependencies: tuple = ()
     entries: dict = field(default_factory=dict)
 
@@ -161,16 +167,16 @@ class Lock:
     def add(self, entry: LockEntry) -> None:
         self.entries[entry.id] = entry
 
-    def reachable(self, ids) -> list:
-        """List the ids below `ids`, each once, in walk order."""
+    def reachable(self, arrows) -> list:
+        """List the ids below `arrows`, each once, in walk order."""
         seen = []
-        pending = list(ids)
+        pending = [asked.id for asked in arrows]
         while pending:
             entry_id = pending.pop(0)
             if entry_id in seen:
                 continue
             seen.append(entry_id)
-            pending.extend(self.entries[entry_id].dependencies)
+            pending.extend(asked.id for asked in self.entries[entry_id].dependencies)
         return seen
 
     def subtree(self, entry_id: str, context: dict) -> "Lock":
@@ -204,8 +210,8 @@ class Lock:
         dependencies reported.
         """
         names = set(conditioned_on)
-        for entry_id in self.dependencies:
-            names |= set(self.entries[entry_id].resolved.conditioned_on)
+        for asked in self.dependencies:
+            names |= set(self.entries[asked.id].resolved.conditioned_on)
         self.resolved_for = {name: context[name] for name in sorted(names)}
 
     def settle_built(self, entry_id: str, record) -> None:
@@ -276,7 +282,7 @@ class Lock:
     def to_dict(self) -> dict:
         return {
             "resolved_for": self.resolved_for,
-            "dependencies": list(self.dependencies),
+            "dependencies": [asked.to_dict() for asked in self.dependencies],
             "entries": [entry.to_dict() for entry in self.entries.values()],
         }
 
@@ -284,7 +290,10 @@ class Lock:
     def from_dict(cls, data: dict) -> "Lock":
         lock = cls(
             resolved_for=dict(data.get("resolved_for", {})),
-            dependencies=tuple(data.get("dependencies", ())),
+            dependencies=tuple(
+                AskedDependency.from_dict(asked)
+                for asked in data.get("dependencies", ())
+            ),
         )
         for recorded in data.get("entries", ()):
             lock.add(LockEntry.from_dict(recorded))
