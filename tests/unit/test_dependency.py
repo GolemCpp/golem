@@ -18,6 +18,12 @@ from golemcpp.golem.locator import Locator
 from golemcpp.golem import safe_part
 from golemcpp.golem.resource_manager import make_revision_part
 from golemcpp.golem.version_resolver import VersionResolver
+from golemcpp.golem.asked_dependency import AskedDependency
+from golemcpp.golem.build_resolution import BuildResolution
+from golemcpp.golem.lockfile import LockEntry
+from golemcpp.golem.requested_build import RequestedBuild
+from golemcpp.golem.resolved_version import ResolvedVersion
+from golemcpp.golem.source_id import SourceId
 
 # A full object name, so make_revision_part abbreviates it the way it
 # abbreviates a real one.
@@ -600,3 +606,43 @@ def test_what_a_dependency_landed_on_is_reported_in_one_line():
     dependency.report_resolution(reported.append)
 
     assert reported == ["json: ^3.0.0 -> v3.12.0 ({})".format(STUB_REVISION)]
+
+
+def test_a_dependency_is_read_back_from_an_entry_and_one_of_its_arrows():
+    # A golemfile below the root is not read for this. The entry says how the
+    # build was asked for and the arrow says what was asked of it.
+    entry = LockEntry(
+        request=RequestedBuild(
+            location="git+https://github.com/example/clock.git#^1.0.0",
+            link="static",
+            runtime_link="shared",
+            runtime_variant="debug",
+            variant="debug",
+        ),
+        resolved=BuildResolution(
+            locator="https://github.com/example/clock.git",
+            kind="git",
+            identity=SourceId.parse("@clock@example@github.com"),
+            version=ResolvedVersion(reference="v1.2.0", revision="ab" * 20),
+            content="feedface",
+        ),
+        built="deadbeef",
+    )
+
+    dep = Dependency.from_lock_entry(
+        entry, AskedDependency(id=entry.id, imports=("core",), targets=("tools",))
+    )
+
+    assert dep.link == ["static"]
+    assert dep.runtime_link == ["shared"]
+    assert dep.runtime_variant == ["debug"]
+    assert dep.variant == ["debug"]
+    assert dep.imports == ["core"]
+    assert dep.targets == ["tools"]
+    assert dep.resolved == entry.resolved.to_dependency_resolution()
+    # What it asks for has to digest to the entry it was read from, so the
+    # version comes back out of the location the request records.
+    assert dep.requested_location() == entry.request.location
+    # The identity names it in a message, since a declared name is local to the
+    # golemfile that wrote it.
+    assert dep.get_display_name() == "clock"

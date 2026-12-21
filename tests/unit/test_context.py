@@ -291,11 +291,12 @@ def make_runtime_context(
     is a different case and only a request may emit selecting flags.
     """
     context = Context.__new__(Context)
-    # All three are set by Context.__init__, which building through __new__
+    # All of these are set by Context.__init__, which building through __new__
     # skips. A build resolves nothing, so no cookbook is ever consulted.
     context.project = None
     context.settings = None
     context.deps_resolve = False
+    context.deps_built = []
     context.context = SimpleNamespace(
         options=SimpleNamespace(
             variant=variant,
@@ -1058,6 +1059,12 @@ def test_a_miss_refuses_a_read_only_cache_location(monkeypatch):
         resolved=DependencyResolution(kind="git"),
         imports=[],
         targets=[],
+        link=[],
+        runtime_link=[],
+        runtime_variant=[],
+        variant=[],
+        version_regex="",
+        requested_location=lambda: "git+https://github.com/example/demo.git#^1.0.0",
     )
 
     with pytest.raises(RuntimeError, match="read-only cache location /shared/cache"):
@@ -1073,6 +1080,12 @@ def make_dep_for_a_build():
         resolved=DependencyResolution(kind="git"),
         imports=[],
         targets=[],
+        link=[],
+        runtime_link=[],
+        runtime_variant=[],
+        variant=[],
+        version_regex="",
+        requested_location=lambda: "git+https://github.com/example/demo.git#^1.0.0",
     )
 
 
@@ -1097,6 +1110,54 @@ def run_dep_command_for_a_build(monkeypatch, answers):
     )
 
     return built, asked
+
+
+def test_walking_one_dependency_three_times_builds_it_once(monkeypatch):
+    # A build command walks its dependencies once per configuration it holds, so
+    # a second invocation under the walk would write the same files.
+    context = make_runtime_context(runtime_variant="release")
+    context.deps_resolve = False
+    stub_dependency_manager(monkeypatch, context)
+    monkeypatch.setattr(golem_context.Logs, "warn", lambda *args, **kwargs: None)
+    context.read_build_readiness = lambda dep, command: golem_context.BuildReadiness(
+        needs_building=True, missing_artifacts=["libdemo.a"]
+    )
+    context.get_dep_build_location = lambda dep: "/tmp/built"
+    context.write_asked_record = lambda dep, path: None
+    context.use_dep = lambda config, dep: None
+    built = []
+    context.run_dep_command = lambda dep, command: built.append(command)
+
+    for _ in range(3):
+        context.dep_command(
+            config=None, dep=make_dep_for_a_build(), command="build", enable_env=True
+        )
+
+    assert built == ["build"]
+
+
+def test_two_consumers_asking_different_targets_get_two_builds(monkeypatch):
+    # Two consumers asking different targets share one entry, and both
+    # invocations have to run for both sets of files to exist.
+    context = make_runtime_context(runtime_variant="release")
+    context.deps_resolve = False
+    stub_dependency_manager(monkeypatch, context)
+    monkeypatch.setattr(golem_context.Logs, "warn", lambda *args, **kwargs: None)
+    context.read_build_readiness = lambda dep, command: golem_context.BuildReadiness(
+        needs_building=True
+    )
+    context.get_dep_build_location = lambda dep: "/tmp/built"
+    context.write_asked_record = lambda dep, path: None
+    context.use_dep = lambda config, dep: None
+    built = []
+    context.run_dep_command = lambda dep, command: built.append(command)
+
+    for targets in (["tools"], ["samples"], ["tools"]):
+        dep = make_dep_for_a_build()
+        dep.targets = targets
+        context.dep_command(config=None, dep=dep, command="build", enable_env=True)
+
+    assert built == ["build", "build"]
 
 
 def test_a_build_already_done_once_the_root_is_locked_is_not_run(monkeypatch):

@@ -87,6 +87,43 @@ class Dependency(Configuration):
         # project. Recomputed on every command rather than serialized.
         self.implicit = False
 
+    @classmethod
+    def from_lock_entry(cls, entry, arrow) -> "Dependency":
+        """
+        Make the dependency a lock entry describes, as one consumer asked for it.
+
+        An entry records how a dependency is built, whereas an arrow records what is
+        consumed from it.
+
+        `shallow` is absent from a lock, since it only changes how much of a source a
+        fetch takes and the source is already in the cache.
+        """
+        request = entry.request
+
+        # The version sits inside the location a request records.
+        _, version = source_location.split_version(request.location)
+
+        dependency = cls(
+            # The name a golemfile gave it is local to that file and absent from
+            # the lock, so the identity's own name labels it in a message.
+            name=str(entry.resolved.identity.name) if entry.resolved.identity else "",
+            location=request.location,
+            version=version,
+            version_regex=request.version_regex,
+            imports=list(arrow.imports),
+            targets=list(arrow.targets),
+            link=[request.link] if request.link else None,
+            runtime_link=[request.runtime_link] if request.runtime_link else None,
+            runtime_variant=(
+                [request.runtime_variant] if request.runtime_variant else None
+            ),
+            variant=[request.variant] if request.variant else None,
+        )
+
+        dependency.resolved = entry.resolved.to_dependency_resolution()
+
+        return dependency
+
     def __str__(self):
         return helpers.print_obj(self)
 

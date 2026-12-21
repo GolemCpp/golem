@@ -102,7 +102,10 @@ def test_two_asks_of_one_source_are_two_entries():
 
     assert d_plain.id != d_flagged.id
     assert d_plain.request.resolution_key == d_flagged.request.resolution_key
-    assert set(lock.reachable(c.dependencies)) == {d_plain.id, d_flagged.id}
+    assert set(lock.list_entry_ids_in_the_subtree(c.dependencies)) == {
+        d_plain.id,
+        d_flagged.id,
+    }
 
 
 def test_a_lock_matches_a_context_on_the_fields_it_names_alone():
@@ -136,10 +139,34 @@ def test_two_arrows_can_point_at_one_entry():
     read = Lockfile.from_dict(Lockfile(locks=[lock]).to_dict()).locks[0]
 
     assert read.dependencies == lock.dependencies
-    assert read.reachable(read.dependencies) == [d.id]
+    assert read.list_entry_ids_in_the_subtree(read.dependencies) == [d.id]
 
 
-def test_the_asks_on_an_arrow_are_not_in_the_entry_digest():
+def test_the_arrows_pointing_at_an_entry_are_listed_once_each():
+    # One entry can be reached by arrows that differ, and by the same arrow twice.
+    d = make_entry("d", "^3.0.0")
+    c = replace(
+        make_entry("c", "~2.1"),
+        dependencies=(AskedDependency(id=d.id, targets=("tools",)),),
+    )
+    lock = Lock(
+        dependencies=(
+            AskedDependency(id=c.id),
+            AskedDependency(id=d.id, targets=("tools",)),
+            AskedDependency(id=d.id),
+        )
+    )
+    for entry in (c, d):
+        lock.add(entry)
+
+    assert lock.list_arrows_pointing_at(d.id) == [
+        AskedDependency(id=d.id, targets=("tools",)),
+        AskedDependency(id=d.id),
+    ]
+    assert lock.list_arrows_pointing_at(c.id) == [AskedDependency(id=c.id)]
+
+
+def test_the_imports_and_targets_of_an_arrow_are_not_in_the_entry_digest():
     asking = make_entry("c", "~2.1")
     plain = replace(asking, dependencies=arrows("7f03b2d1"))
     asking = replace(

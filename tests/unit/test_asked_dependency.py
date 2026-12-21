@@ -4,7 +4,7 @@ from golemcpp.golem import lock_built_digest
 from golemcpp.golem.asked_dependency import AskedDependency
 
 
-def test_an_arrow_records_the_entry_and_what_was_asked_of_it():
+def test_an_arrow_records_the_entry_and_what_is_consumed_from_it():
     asked = AskedDependency(id="7f03b2d1", imports=("core",), targets=("tools",))
 
     assert asked.to_dict() == {
@@ -25,7 +25,7 @@ def test_an_arrow_survives_being_read_back():
     assert AskedDependency.from_dict(asked.to_dict()) == asked
 
 
-def test_what_was_asked_is_not_in_the_digest_of_a_build():
+def test_the_imports_and_targets_are_not_in_the_digest_of_a_build():
     # Two consumers asking different targets of one source share one build, so
     # the asks must not change the name of that build.
     plain = AskedDependency(id="7f03b2d1")

@@ -167,8 +167,10 @@ class Lock:
     def add(self, entry: LockEntry) -> None:
         self.entries[entry.id] = entry
 
-    def reachable(self, arrows) -> list:
-        """List the ids below `arrows`, each once, in walk order."""
+    def list_entry_ids_in_the_subtree(self, arrows) -> list:
+        """
+        List the entry ids the given arrows reach, each once, in walk order.
+        """
         seen = []
         pending = [asked.id for asked in arrows]
         while pending:
@@ -178,6 +180,22 @@ class Lock:
             seen.append(entry_id)
             pending.extend(asked.id for asked in self.entries[entry_id].dependencies)
         return seen
+
+    def list_arrows_pointing_at(self, entry_id: str) -> list:
+        """
+        List every arrow of this lock pointing at an entry, duplicates removed.
+
+        An entry records how a dependency is built, whereas an arrow records what is
+        consumed from it.
+        """
+        found_arrows = []
+        for arrows in [self.dependencies] + [
+            entry.dependencies for entry in self.entries.values()
+        ]:
+            for arrow in arrows:
+                if arrow.id == entry_id and arrow not in found_arrows:
+                    found_arrows.append(arrow)
+        return found_arrows
 
     def subtree(self, entry_id: str, context: dict) -> "Lock":
         """
@@ -197,8 +215,8 @@ class Lock:
             },
             dependencies=entry.dependencies,
             entries={
-                reached: self.entries[reached]
-                for reached in self.reachable(entry.dependencies)
+                entry_id: self.entries[entry_id]
+                for entry_id in self.list_entry_ids_in_the_subtree(entry.dependencies)
             },
         )
 
@@ -244,7 +262,7 @@ class Lock:
         A record carries the `built` of what the build was linked against, therefore
         a leaf is named before whatever asks for it.
         """
-        for entry_id in reversed(self.reachable(self.dependencies)):
+        for entry_id in reversed(self.list_entry_ids_in_the_subtree(self.dependencies)):
             self.settle_built(entry_id, self.make_asked_record(entry_id, context))
 
     def merge(self, other: "Lock") -> None:

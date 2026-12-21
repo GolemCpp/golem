@@ -128,6 +128,7 @@ class Context:
 
         self.compiler_commands = []
         self.deps_to_resolve = []
+        self.deps_built = []
 
         self.version = Version(
             working_dir=self.get_project_dir(), build_number=self.get_build_number()
@@ -2697,8 +2698,6 @@ class Context:
                 '--force-version="{}"'.format(dep.resolved.version.reference)
             ]
 
-        dependencies_options = path_options + []
-
         command_options = path_options + []
 
         export_options = path_options + []
@@ -2712,12 +2711,6 @@ class Context:
         else:
             helpers.run_task(
                 helpers.make_golem_command("configure") + configure_options,
-                cwd=repo_path,
-            )
-
-        if command == "build":
-            helpers.run_task(
-                helpers.make_golem_command("dependencies") + dependencies_options,
                 cwd=repo_path,
             )
 
@@ -3072,6 +3065,11 @@ class Context:
             self.resolve_dependency(dep)
             return
 
+        self.make_dep_build_ready(dep, command)
+        self.use_dep(config, dep)
+
+    def make_dep_build_ready(self, dep, command) -> None:
+        """Build the dependency if something is missing and needed."""
         cached_dep = self.get_dep_cached_resource(dep)
         self.refuse_a_dirty_source(dep, cached_dep)
 
@@ -3089,6 +3087,10 @@ class Context:
                     readiness.missing
                 )
             )
+
+        if readiness.needs_building and self.was_built_already(dep):
+            # Don't build a dependency found already built in this process.
+            readiness = replace(readiness, needs_building=False)
 
         if readiness.needs_building:
             if readiness.missing_artifacts:
@@ -3114,8 +3116,19 @@ class Context:
                 if self.read_build_readiness(dep, command).needs_building:
                     self.write_asked_record(dep, self.get_dep_build_location(dep))
                     self.run_dep_command(dep, command)
+            self.deps_built.append(self.make_dep_build_key(dep))
 
-        self.use_dep(config, dep)
+    def make_dep_build_key(self, dep):
+        """Make the key that uniquely identifies a build invocation."""
+        return (
+            self.make_requested_build_for(dep).id,
+            tuple(dep.imports),
+            tuple(dep.targets),
+        )
+
+    def was_built_already(self, dep) -> bool:
+        """Has a build already run for this ask in this process?"""
+        return self.make_dep_build_key(dep) in self.deps_built
 
     def refuse_a_dirty_source(self, dep, cached_dep) -> None:
         """
@@ -6756,7 +6769,25 @@ class Context:
 
         print("Done")
 
+    def build_dependencies_from_the_lock(self):
+        """
+        Build every dependency the lock records, deepest first, one build per ask.
+        """
+        if self.lock is None:
+            return
+
+        for entry_id in reversed(
+            self.lock.list_entry_ids_in_the_subtree(self.lock.dependencies)
+        ):
+            entry = self.lock.entry(entry_id)
+            for arrow in self.lock.list_arrows_pointing_at(entry_id):
+                self.make_dep_build_ready(
+                    Dependency.from_lock_entry(entry, arrow), "build"
+                )
+
     def dependencies(self):
+        self.build_dependencies_from_the_lock()
+
         tasks_and_targets = self.get_tasks_and_targets_to_process()
         for task, targets_to_process in tasks_and_targets:
             config, _ = self.iterate_over_task(

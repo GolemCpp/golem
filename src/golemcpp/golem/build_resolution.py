@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from dataclasses import field
 
 from golemcpp.golem import lock_built_digest
+from golemcpp.golem.dependency_resolution import DependencyResolution
 from golemcpp.golem.dependency_resolution import RecipeLink
 from golemcpp.golem.resolved_version import ResolvedVersion
 from golemcpp.golem.source_id import SourceId
@@ -98,6 +99,19 @@ class BuildResolution:
         if self.version.revision:
             parts.append(self.version.revision)
         return " ".join(parts) or "nothing"
+
+    def to_dependency_resolution(self) -> "DependencyResolution":
+        """
+        Project the lock's resolved half back onto what golem works out at runtime.
+        """
+        return DependencyResolution(
+            locator=self.locator,
+            kind=self.kind,
+            identity=self.identity,
+            version=self.version,
+            recipe=tuple(self.recipe),
+            content=self.content,
+        )
 
     @classmethod
     def from_dependency_resolution(cls, resolution) -> "BuildResolution":
