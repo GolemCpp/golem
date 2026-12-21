@@ -5,7 +5,7 @@ import pytest
 
 from golemcpp.golem import lock_built_digest
 from golemcpp.golem import lockfile
-from golemcpp.golem.asked_dependency import AskedDependency
+from golemcpp.golem.dependency_arrow import DependencyArrow
 from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem.dependency_resolution import RecipeLink
 from golemcpp.golem.lockfile import Lock
@@ -35,7 +35,7 @@ def make_entry(name, version="^1.0.0", revision=None, dependencies=(), **request
 
 def arrows(*entry_ids):
     """Arrows with no imports and no targets."""
-    return tuple(AskedDependency(id=entry_id) for entry_id in entry_ids)
+    return tuple(DependencyArrow(id=entry_id) for entry_id in entry_ids)
 
 
 def make_values(**changed):
@@ -126,12 +126,12 @@ def test_a_lock_matches_a_context_on_the_fields_it_names_alone():
 
 def test_two_arrows_can_point_at_one_entry():
     # Two declarations of one source asking different targets are one entry and
-    # two arrows, so the asks cannot sit on the entry.
+    # two arrows, therefore `imports` and `targets` cannot sit on the entry.
     d = make_entry("d", "^3.0.0")
     lock = Lock(
         dependencies=(
-            AskedDependency(id=d.id, targets=("tools",)),
-            AskedDependency(id=d.id, targets=("samples",)),
+            DependencyArrow(id=d.id, targets=("tools",)),
+            DependencyArrow(id=d.id, targets=("samples",)),
         )
     )
     lock.add(d)
@@ -147,23 +147,23 @@ def test_the_arrows_pointing_at_an_entry_are_listed_once_each():
     d = make_entry("d", "^3.0.0")
     c = replace(
         make_entry("c", "~2.1"),
-        dependencies=(AskedDependency(id=d.id, targets=("tools",)),),
+        dependencies=(DependencyArrow(id=d.id, targets=("tools",)),),
     )
     lock = Lock(
         dependencies=(
-            AskedDependency(id=c.id),
-            AskedDependency(id=d.id, targets=("tools",)),
-            AskedDependency(id=d.id),
+            DependencyArrow(id=c.id),
+            DependencyArrow(id=d.id, targets=("tools",)),
+            DependencyArrow(id=d.id),
         )
     )
     for entry in (c, d):
         lock.add(entry)
 
     assert lock.list_arrows_pointing_at(d.id) == [
-        AskedDependency(id=d.id, targets=("tools",)),
-        AskedDependency(id=d.id),
+        DependencyArrow(id=d.id, targets=("tools",)),
+        DependencyArrow(id=d.id),
     ]
-    assert lock.list_arrows_pointing_at(c.id) == [AskedDependency(id=c.id)]
+    assert lock.list_arrows_pointing_at(c.id) == [DependencyArrow(id=c.id)]
 
 
 def test_the_imports_and_targets_of_an_arrow_are_not_in_the_entry_digest():
@@ -171,7 +171,7 @@ def test_the_imports_and_targets_of_an_arrow_are_not_in_the_entry_digest():
     plain = replace(asking, dependencies=arrows("7f03b2d1"))
     asking = replace(
         asking,
-        dependencies=(AskedDependency(id="7f03b2d1", targets=("tools",)),),
+        dependencies=(DependencyArrow(id="7f03b2d1", targets=("tools",)),),
     )
 
     assert lock_built_digest.digest_record(

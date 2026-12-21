@@ -18,7 +18,7 @@ from golemcpp.golem.locator import Locator
 from golemcpp.golem import safe_part
 from golemcpp.golem.resource_manager import make_revision_part
 from golemcpp.golem.version_resolver import VersionResolver
-from golemcpp.golem.asked_dependency import AskedDependency
+from golemcpp.golem.dependency_arrow import DependencyArrow
 from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem.lockfile import LockEntry
 from golemcpp.golem.requested_build import RequestedBuild
@@ -609,8 +609,8 @@ def test_what_a_dependency_landed_on_is_reported_in_one_line():
 
 
 def test_a_dependency_is_read_back_from_an_entry_and_one_of_its_arrows():
-    # A golemfile below the root is not read for this. The entry says how the
-    # build was asked for and the arrow says what was asked of it.
+    # A golemfile below the root is not read for this. The entry records how
+    # the build was asked for and the arrow what is consumed from it.
     entry = LockEntry(
         request=RequestedBuild(
             location="git+https://github.com/example/clock.git#^1.0.0",
@@ -630,7 +630,7 @@ def test_a_dependency_is_read_back_from_an_entry_and_one_of_its_arrows():
     )
 
     dep = Dependency.from_lock_entry(
-        entry, AskedDependency(id=entry.id, imports=("core",), targets=("tools",))
+        entry, DependencyArrow(id=entry.id, imports=("core",), targets=("tools",))
     )
 
     assert dep.link == ["static"]

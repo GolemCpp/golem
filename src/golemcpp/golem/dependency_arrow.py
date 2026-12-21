@@ -1,5 +1,5 @@
 """
-A dependency as one consumer asked for it, which is an arrow in a lock.
+An arrow in a lock, from a consumer, referring to the dependency it asked for.
 
 Two consumers asking different targets of one dependency still implies one single lock
 entry for this dependency. `imports` and `targets` stay on the consumer side (in the
@@ -19,7 +19,7 @@ NOT_IN_BUILT = ("imports", "targets")
 
 
 @dataclass(frozen=True)
-class AskedDependency:
+class DependencyArrow:
     # The entry this arrow points at.
     id: str = ""
     # The exports the consumer links against, empty when it takes the defaults.
@@ -41,7 +41,7 @@ class AskedDependency:
         return lock_built_digest.declare(recorded, NOT_IN_BUILT)
 
     @classmethod
-    def from_dict(cls, data: dict) -> "AskedDependency":
+    def from_dict(cls, data: dict) -> "DependencyArrow":
         return cls(
             id=data.get("id", ""),
             imports=tuple(data.get("imports", ())),
