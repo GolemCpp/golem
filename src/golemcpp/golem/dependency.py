@@ -306,9 +306,6 @@ class Dependency(Configuration):
 
         self.version = requested_version
 
-    def is_non_git_directory(self):
-        return self.resolved.kind == source.SOURCE_TYPE_DIRECTORY
-
     def resolve(self):
         resolved = VersionResolver.resolve_requested(
             self.requested_source(), self.resolved.version, require_revision=True

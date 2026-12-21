@@ -34,6 +34,9 @@ class BuildResolution:
     identity: SourceId = None
     version: ResolvedVersion = field(default_factory=ResolvedVersion)
     recipe: tuple = ()
+    # Digest of the source's content, when there is no revision. (see
+    # tree_digest.digest_content). E.g. a copied directory
+    content: str = ""
     # The context fields this resolution is conditioned on, named by the
     # conditions of the project resolved here and of its own dependencies.
     conditioned_on: tuple = ()
@@ -51,6 +54,8 @@ class BuildResolution:
             recorded["version"] = self.version.to_dict()
         if self.recipe:
             recorded["recipe"] = [link.to_dict() for link in self.recipe]
+        if self.content:
+            recorded["content"] = self.content
         if self.conditioned_on:
             recorded["conditioned_on"] = list(self.conditioned_on)
         return lock_built_digest.declare(recorded, NOT_IN_BUILT)
@@ -66,6 +71,7 @@ class BuildResolution:
             identity=SourceId.parse(identity) if identity else None,
             version=ResolvedVersion.from_dict(data.get("version")),
             recipe=tuple(RecipeLink.from_dict(link) for link in data.get("recipe", ())),
+            content=data.get("content", ""),
             conditioned_on=tuple(data.get("conditioned_on", ())),
         )
         if resolution.locator:
@@ -102,4 +108,5 @@ class BuildResolution:
             identity=resolution.identity,
             version=resolution.version,
             recipe=tuple(resolution.recipe),
+            content=resolution.content,
         )

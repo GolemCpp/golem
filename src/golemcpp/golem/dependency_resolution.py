@@ -84,6 +84,12 @@ class DependencyResolution:
     # Which recipes served it, most derived first. Empty where a recipe served
     # none of it, and where nothing fetched it to find out.
     recipe: tuple = ()
+    # Digest of the source's content, when there is no revision.
+    content: str = ""
+
+    def settle_content(self, content: str) -> "DependencyResolution":
+        """Modify a copy of this resolution with the digest of the source's content."""
+        return replace(self, content=content)
 
     def __bool__(self) -> bool:
         """
@@ -93,7 +99,12 @@ class DependencyResolution:
         resolved. A caller asking whether a version was found asks `version`.
         """
         return bool(
-            self.locator or self.kind or self.identity or self.version or self.recipe
+            self.locator
+            or self.kind
+            or self.identity
+            or self.version
+            or self.recipe
+            or self.content
         )
 
     def describe(self) -> str:
@@ -157,6 +168,9 @@ class DependencyResolution:
         if self.recipe:
             recorded["recipe"] = [link.to_dict() for link in self.recipe]
 
+        if self.content:
+            recorded["content"] = self.content
+
         return recorded
 
     @classmethod
@@ -173,4 +187,5 @@ class DependencyResolution:
             identity=SourceId.parse(identity) if identity else None,
             version=ResolvedVersion.from_dict(data.get("version")),
             recipe=tuple(RecipeLink.from_dict(link) for link in data.get("recipe", ())),
+            content=data.get("content", ""),
         )

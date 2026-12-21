@@ -62,6 +62,8 @@ from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem import condition
 from golemcpp.golem.target_platform import TargetPlatform
 from golemcpp.golem import locator
+from golemcpp.golem import directory_fetcher
+from golemcpp.golem import source
 from golemcpp.golem.source import Source
 from golemcpp.golem.recipe_resolver import RecipeResolver
 from golemcpp.golem.source_id import SourceId
@@ -2491,7 +2493,19 @@ class Context:
                     artifacts_list.append(Artifact(abspath, relpath, path_build))
         return artifacts_list
 
-    def record_dependency_recipe(self, dep, source_path):
+    def record_dependency_content(self, dep, cached_dep):
+        """
+        Record the digest of the dependency's content, when no revision.
+
+        Empty digest if there is already a revision.
+        """
+        manager = get_dependency_manager(self.cache_configuration)
+
+        dep.resolved = dep.resolved.settle_content(
+            manager.read_fetched(cached_dep).content
+        )
+
+    def record_dependency_recipe(self, dep, cached_dep):
         """
         Record which recipes serve a dependency, in what it resolved to.
 
@@ -2503,7 +2517,7 @@ class Context:
             return
 
         # A dependency holding its own project file needs no recipe.
-        if project_file.holds_a_project(source_path):
+        if project_file.holds_a_project(cached_dep.source_path):
             return
 
         # Quietly: the sub-invocation about to run announces the recipe it uses.
@@ -2544,16 +2558,32 @@ class Context:
         with manager.lock_resource(manager.get_cached_resource(dep)):
             self.run_dep_invocation(dep, command, manager)
 
+    def should_the_source_be_refreshed(self, dep, command) -> bool:
+        """
+        Should the dependency's source be refreshed?
+
+        A source always needs a refresh before a build, because it can be left dirty
+        by a previous build.
+
+        But copied directories are a special case. They cannot be refreshed before a
+        build, because this requires access to their origin, which only a resolve can
+        do. And since they aren't repositories, they have no revision. Therefore,
+        they always need a refresh at resolve time in case they are out of date.
+        """
+        if dep.resolved.kind == source.SOURCE_TYPE_DIRECTORY:
+            return command == "resolve"
+
+        return command == "build"
+
     def run_dep_invocation(self, dep, command, manager):
 
-        should_clean_repo = False
+        should_refresh = self.should_the_source_be_refreshed(dep, command)
         if command == "resolve":
             Logs.info(
                 "Resolving {} ({})...".format(dep.get_display_name(), dep.version)
             )
         elif command == "build":
             Logs.info("Building {} ({})...".format(dep.get_display_name(), dep.version))
-            should_clean_repo = True
         else:
             Logs.info(
                 "Running {} on {} ({})...".format(
@@ -2561,8 +2591,10 @@ class Context:
                 )
             )
 
-        repo_path = manager.install(dep, refresh=should_clean_repo).source_path
-        self.record_dependency_recipe(dep, repo_path)
+        cached_dep = manager.install(dep, refresh=should_refresh)
+        repo_path = cached_dep.source_path
+        self.record_dependency_content(dep, cached_dep)
+        self.record_dependency_recipe(dep, cached_dep)
 
         if command == "resolve":
             build_path = os.path.join(
@@ -3041,6 +3073,7 @@ class Context:
             return
 
         cached_dep = self.get_dep_cached_resource(dep)
+        self.refuse_a_dirty_source(dep, cached_dep)
 
         # Ensuring ahead of the sub-invocation if something is missing.
         readiness = self.read_build_readiness(dep, command)
@@ -3084,6 +3117,26 @@ class Context:
 
         self.use_dep(config, dep)
 
+    def refuse_a_dirty_source(self, dep, cached_dep) -> None:
+        """
+        Refuse a copied source that no longer holds what was copied into it.
+
+        It is refused because a dirty source can't be trusted, and restoring it means
+        copying the origin again, which only a resolve does.
+        """
+        if dep.resolved.kind != source.SOURCE_TYPE_DIRECTORY:
+            return
+
+        if not directory_fetcher.was_dirtied(cached_dep.source_path):
+            return
+
+        raise RuntimeError(
+            "The copied source of {} was written into since it was copied.\n"
+            "Hint: only a resolve copies a directory. Run golem resolve.".format(
+                dep.get_display_name()
+            )
+        )
+
     def read_build_readiness(self, dep, command):
         """
         Read how ready a dependency's build directory is for the request at hand.
@@ -3117,9 +3170,6 @@ class Context:
                     are_artifacts_availables = False
                     missing_artifacts.append(path)
         else:
-            are_artifacts_availables = False
-
-        if dep.is_non_git_directory():
             are_artifacts_availables = False
 
         return BuildReadiness(

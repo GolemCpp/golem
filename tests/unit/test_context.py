@@ -10,6 +10,10 @@ from waflib.Tools import msvc
 
 from golemcpp.golem.resource_manager import ResourceManager
 from golemcpp.golem.build_resolution import BuildResolution
+from golemcpp.golem.dependency_resolution import DependencyResolution
+from golemcpp.golem.directory_fetcher import DirectoryFetcher
+from golemcpp.golem.fetch_policy import FetchPolicy
+from golemcpp.golem.fetched import Fetched
 from golemcpp.golem.resolved_version import ResolvedVersion
 from golemcpp.golem import safe_part
 from golemcpp.golem import (
@@ -941,6 +945,7 @@ def stub_dependency_manager(
             get_cached_resource=lambda dep: cached_dep,
             install=install,
             lock_resource=lock_resource,
+            read_fetched=lambda cached_resource: Fetched(),
         ),
     )
 
@@ -979,7 +984,9 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
         link=None,
         variant=None,
         shallow=False,
-        resolved=ResolvedVersion(reference="1.0.0", revision="cafebabe"),
+        resolved=DependencyResolution(
+            version=ResolvedVersion(reference="1.0.0", revision="cafebabe")
+        ),
         imports=["demo"],
         targets=[],
     )
@@ -1048,7 +1055,7 @@ def test_a_miss_refuses_a_read_only_cache_location(monkeypatch):
         name="demo",
         get_display_name=lambda: "demo",
         resolve=lambda: None,
-        is_non_git_directory=lambda: False,
+        resolved=DependencyResolution(kind="git"),
         imports=[],
         targets=[],
     )
@@ -1063,7 +1070,7 @@ def make_dep_for_a_build():
         name="demo",
         get_display_name=lambda: "demo",
         resolve=lambda: None,
-        is_non_git_directory=lambda: False,
+        resolved=DependencyResolution(kind="git"),
         imports=[],
         targets=[],
     )
@@ -1155,7 +1162,9 @@ def test_run_dep_command_refreshes_the_repository_only_when_building(monkeypatch
                 link=None,
                 variant=None,
                 shallow=False,
-                resolved=ResolvedVersion(reference="1.0.0", revision="cafebabe"),
+                resolved=DependencyResolution(
+                    version=ResolvedVersion(reference="1.0.0", revision="cafebabe")
+                ),
                 imports=["demo"],
                 targets=[],
             ),
@@ -1197,7 +1206,7 @@ def test_directory_dependency_is_detected_as_non_git(tmp_path):
 
     dependency.update_source(str(tmp_path))
 
-    assert dependency.is_non_git_directory()
+    assert dependency.resolved.kind == "directory"
     assert detect_kind(Locator(dependency.directory)) == "directory"
 
 
@@ -3006,6 +3015,45 @@ def test_nothing_is_recorded_in_a_read_only_cache(tmp_path):
         ).last_used_at
         == long_ago
     )
+
+
+def test_a_build_refuses_a_dirty_copied_source(tmp_path):
+    # Restoring it means copying the origin again, which only a resolve does.
+    origin = tmp_path / "mylib"
+    origin.mkdir()
+    (origin / "marker.txt").write_text("copied\n", encoding="utf-8")
+    copy = tmp_path / "cache" / "mylib" / "source"
+    DirectoryFetcher(
+        str(copy), Source.for_directory(origin.resolve().as_uri()), FetchPolicy()
+    ).populate()
+    (copy / "left-by-a-build.txt").write_text("stale\n", encoding="utf-8")
+
+    context = make_runtime_context()
+    dep = SimpleNamespace(
+        get_display_name=lambda: "mylib",
+        resolved=DependencyResolution(kind="directory"),
+    )
+
+    with pytest.raises(RuntimeError, match="golem resolve"):
+        context.refuse_a_dirty_source(dep, SimpleNamespace(source_path=str(copy)))
+
+
+def test_a_build_takes_a_clean_copied_source(tmp_path):
+    origin = tmp_path / "mylib"
+    origin.mkdir()
+    (origin / "marker.txt").write_text("copied\n", encoding="utf-8")
+    copy = tmp_path / "cache" / "mylib" / "source"
+    DirectoryFetcher(
+        str(copy), Source.for_directory(origin.resolve().as_uri()), FetchPolicy()
+    ).populate()
+
+    context = make_runtime_context()
+    dep = SimpleNamespace(
+        get_display_name=lambda: "mylib",
+        resolved=DependencyResolution(kind="directory"),
+    )
+
+    context.refuse_a_dirty_source(dep, SimpleNamespace(source_path=str(copy)))
 
 
 def test_a_build_the_lock_does_not_name_records_nothing(tmp_path):

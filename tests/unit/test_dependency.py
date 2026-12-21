@@ -28,7 +28,6 @@ def test_dependency_accepts_repository_keyword():
     dep = Dependency(name="json", repository="https://example.com/json.git")
     assert dep.repository == "https://example.com/json.git"
     assert dep.directory == ""
-    assert dep.is_non_git_directory() is False
 
 
 def test_dependency_accepts_directory_keyword(tmp_path):
@@ -41,7 +40,7 @@ def test_dependency_accepts_directory_keyword(tmp_path):
     # declaration says where, the reading says what.
     dep.update_source(str(tmp_path))
 
-    assert dep.is_non_git_directory() is True
+    assert dep.resolved.kind == "directory"
     # Kept as the golemfile wrote it; what it means sits in `resolved`.
     assert dep.directory == "./mylib"
     assert dep.resolved.locator == (tmp_path / "mylib").resolve().as_uri()
