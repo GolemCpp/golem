@@ -67,6 +67,7 @@
 - **Leave out the flourishes.**
   - Do not pack a relation into a compound adjective: write `a root pinned to a REVISION`, not `a REVISION-pinned root`.
   - Do not give the code intentions it does not have.
+  - **An identifier designates; it does not act.** A locator, a target, a revision, a source id, a set of macros: each one *is* a name, so `an identity names a source` is right — designating is what it is for — but it cannot answer, it cannot carry out a lookup something else performs, and it cannot name *nothing* where the sentence is really about its own state. `a manifest finds the export owning a target`, not `a target names the export filing it`; `an empty locator is empty however it is made`, not `an empty locator names nothing`; `which source an identity resolves to`, not `which source an identity names`, since the cookbooks are what map one to the other. Naming is right where the subject carries names about other things too — a refusal, a report, a manifest, a recipe, a request, a lock, a declaration. `answers` is never right: a program answers a probe, and nothing else answers at all.
   - Do not close a sentence on a punchline such as `..., which is what needs the remote`; state the fact and stop.
   - No section banners, no ASCII art, no changelog or migration notes; git history covers that.
   - Being plain is not being long, so cut a sentence instead of decorating it.

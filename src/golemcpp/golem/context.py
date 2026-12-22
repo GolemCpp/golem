@@ -201,7 +201,7 @@ class Context:
             return os.path.join(directory, filname)
 
         # Tried in the order project.PROJECT_FILE_NAMES lists them, which is
-        # what everything asking whether a directory holds a project answers by.
+        # the order everything asking whether a directory holds a project reads.
         self.project_path = get_project_file_path(project_file.PROJECT_FILE_NAMES[0])
 
         if os.path.exists(self.project_path):
@@ -4275,8 +4275,8 @@ class Context:
         """
         if self.script_building_config is None:
             raise RuntimeError(
-                "get_targets_to_build() answers for the definition whose script "
-                "is running, and no script is running"
+                "get_targets_to_build() names the targets of the definition whose "
+                "script is running, and no script is running"
             )
 
         targets = self.script_building_config.targets
@@ -5393,7 +5393,7 @@ class Context:
         """
         List the development artifacts of a dependency, for a golemfile.
 
-        A target names the export building it.
+        The export building a target is found from the target.
         """
         dep = self.find_dependency(dep_name)
 

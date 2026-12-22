@@ -129,7 +129,7 @@ def test_a_directory_that_is_not_lowercase_is_never_reached(tmp_path):
         resolve([cookbook], "@json@nlohmann@github.com")
 
 
-def test_a_recipe_answering_nothing_is_named_rather_than_skipped(tmp_path):
+def test_a_recipe_holding_nothing_is_named_rather_than_skipped(tmp_path):
     # A directory named right and holding nothing serves nobody, so it is worth
     # pointing at rather than passing over.
     cookbook = make_cookbook(tmp_path, "base", bare=["@json@nlohmann@github.com"])
@@ -166,7 +166,7 @@ def test_a_recipe_saying_only_where_its_source_is_still_serves(tmp_path):
     assert recipe.project_directory == ""
 
 
-def test_a_project_file_in_json_answers_as_well(tmp_path):
+def test_a_project_file_in_json_serves_as_well(tmp_path):
     cookbook = make_cookbook(tmp_path, "base", bare=["@json@nlohmann@github.com"])
     directory = os.path.join(cookbook.source_path, "@json@nlohmann@github.com")
     open(os.path.join(directory, "golemfile.json"), "w").write("{}")
@@ -419,7 +419,7 @@ def test_the_report_names_every_recipe_that_served(tmp_path, capsys):
     assert "@boost: served by @boost (mine) -> @boost (base)" in capsys.readouterr().out
 
 
-def test_a_chain_answering_nothing_names_what_it_was_made_of(tmp_path):
+def test_a_chain_holding_nothing_is_refused_naming_what_it_was_made_of(tmp_path):
     # Neither layer holds a project file or names a locator, and the refusal has
     # to name both: the reader cannot see which one was expected to carry them.
     cookbook = make_cookbook(

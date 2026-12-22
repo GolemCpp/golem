@@ -141,7 +141,7 @@ def test_a_reference_naming_two_dependencies_is_refused():
     assert "@boost@myfork" in str(refusal.value)
 
 
-def test_a_reference_naming_one_of_two_rung_sharing_dependencies_is_answered():
+def test_a_reference_naming_one_of_two_rung_sharing_dependencies_finds_it():
     forked = declare(location="@boost@myfork")
 
     assert find("@boost@myfork", declare(location="@boost@boostorg"), forked) is forked
@@ -155,7 +155,7 @@ def test_a_reference_contradicting_a_declared_version_is_refused():
     assert "^1.80.0" in str(refusal.value)
 
 
-def test_an_entry_no_dependency_answers_is_implied():
+def test_an_entry_no_declaration_refers_to_is_implied():
     assert [reference.text for reference in imply(["@boost"])] == ["@boost"]
 
 

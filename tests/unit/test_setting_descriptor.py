@@ -129,7 +129,7 @@ def test_format_value_is_the_reverse_of_parse():
     ]
 
 
-def test_has_value_treats_a_boolean_as_an_answer_and_falsy_as_unset():
+def test_has_value_treats_a_boolean_as_a_value_and_falsy_as_unset():
     assert has_value(False) is True
     assert has_value(True) is True
 

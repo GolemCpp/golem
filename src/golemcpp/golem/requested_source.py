@@ -3,7 +3,7 @@ Where a resource was asked to come from, before anything was resolved.
 
 A RequestedSource always has a locator.
 
-`source_location` reads a configured location and answers with either a locator
+`source_location` reads a configured location and gives either a locator
 or an identity. An identity says which source is wanted without saying where it
 is, therefore only a locator becomes a RequestedSource.
 
@@ -59,7 +59,7 @@ class RequestedSource:
 
         Refuses the shape naming an identity, since a RequestedSource always has
         a locator. A dependency reads its location through `source_location`
-        instead, which answers either shape.
+        instead, which reads either shape.
         """
         settled = source_location.parse(location, project_directory=project_dir)
 

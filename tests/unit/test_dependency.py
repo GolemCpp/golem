@@ -278,7 +278,7 @@ def test_a_dependency_records_a_whole_resolution_untouched():
     )
 
 
-def test_a_recorded_revision_that_names_no_commit_is_refused():
+def test_a_recorded_revision_that_is_not_a_commit_is_refused():
     # Everything downstream takes a revision for a commit: the cache root is
     # named after it, and the fetch resets onto it without interpreting it. A
     # branch written here would reach git as a revision it reads its own way.
@@ -418,7 +418,7 @@ def test_the_version_asked_of_an_identity_is_asked_of_the_recipes_locator():
     assert str(requested.locator) == BOOST_LOCATOR
 
 
-def test_a_recipe_answering_a_shorter_name_states_nothing_that_contradicts():
+def test_a_recipe_resolved_from_a_shorter_name_contradicts_nothing():
     dependency = settled_from_identity("@boost@boostorg", make_recipe(BOOST_LOCATOR))
 
     assert dependency.resolved.locator == BOOST_LOCATOR
@@ -492,7 +492,7 @@ def test_a_refusal_names_every_locator_the_recipe_was_asked_about():
     assert "@boost@boostorg@gitlab.com" in str(refusal.value)
 
 
-def test_a_dependency_naming_no_import_names_none():
+def test_naming_a_dependency_does_not_make_that_name_an_import():
     # `name` labels the declaration and stops at the project file, so it never
     # stands in for an export: the parent asks the dependency for its defaults.
     assert Dependency(name="boost").imports == []
@@ -557,7 +557,7 @@ def test_an_unnamed_dependency_is_named_to_a_human_by_its_identity():
     assert declared(name="bst", location="@boost").get_display_name() == "bst"
 
 
-def test_an_unnamed_dependency_answers_to_a_rung_of_its_identity():
+def test_an_unnamed_dependency_is_referred_to_by_a_rung_of_its_identity():
     dependency = declared(location="@boost@boostorg@github.com")
 
     assert dependency.is_referred_to_by(refer("@boost"))
@@ -570,23 +570,23 @@ def test_a_reference_qualified_further_than_the_declaration_reaches_nothing():
     assert not declared(location="@boost").is_referred_to_by(refer("@boost@boostorg"))
 
 
-def test_a_dependency_declared_by_its_url_answers_to_its_identity():
+def test_a_dependency_declared_by_its_url_is_referred_to_by_its_identity():
     dependency = declared(repository="https://github.com/nlohmann/json.git")
 
     assert dependency.is_referred_to_by(refer("@json"))
     assert dependency.is_referred_to_by(refer("@json@nlohmann@github.com"))
 
 
-def test_a_named_dependency_answers_to_no_source():
+def test_a_named_dependency_is_referred_to_by_no_source():
     # Naming a declaration is choosing how it is referred to, and the name is
-    # matched before this, so one reaching here answers to nothing.
+    # matched before this, so nothing reaching here refers to it.
     dependency = declared(name="bst", location="@boost")
 
     assert not dependency.is_referred_to_by(refer("@boost"))
     assert not dependency.is_referred_to_by(refer("bst"))
 
 
-def test_an_implied_dependency_answers_to_the_whole_reference():
+def test_an_implied_dependency_is_referred_to_by_the_whole_reference():
     # It is exactly its reference, so a version is part of what reaches it.
     implied = declared(location="@boost#^1.87.0")
     implied.implicit = True

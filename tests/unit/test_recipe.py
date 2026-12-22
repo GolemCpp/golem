@@ -39,23 +39,23 @@ def mirrored(tmp_path):
     return Recipe.resolve(declaration(tmp_path, locator=GITHUB, mirrors=(GITLAB,)))
 
 
-def test_a_recipe_answers_where_its_source_is(tmp_path):
+def test_a_recipe_holds_where_its_source_is(tmp_path):
     recipe = Recipe.resolve(declaration(tmp_path, locator="https://host.xz/j.git"))
 
     assert recipe.locator == "https://host.xz/j.git"
 
 
-def test_a_recipe_answers_where_its_project_file_is(tmp_path):
+def test_a_recipe_holds_where_its_project_file_is(tmp_path):
     recipe = Recipe.resolve(declaration(tmp_path, project=True))
 
     assert recipe.project_directory == str(tmp_path / "@json")
 
 
-def test_a_recipe_saying_neither_answers_nothing(tmp_path):
+def test_a_declaration_holding_neither_resolves_to_no_recipe(tmp_path):
     assert not Recipe.resolve(declaration(tmp_path))
 
 
-def test_a_recipe_saying_either_answers_something(tmp_path):
+def test_a_declaration_holding_either_resolves_to_a_recipe(tmp_path):
     assert Recipe.resolve(declaration(tmp_path, locator="https://host.xz/j.git"))
     assert Recipe.resolve(declaration(tmp_path, project=True))
 
@@ -84,7 +84,7 @@ def test_asking_for_a_project_file_a_recipe_does_not_hold_is_refused(tmp_path):
     assert "holds no project file" in str(refusal.value)
 
 
-def test_what_a_recipe_answers_is_returned_rather_than_refused(tmp_path):
+def test_what_a_recipe_holds_is_returned_rather_than_refused(tmp_path):
     recipe = Recipe.resolve(
         declaration(tmp_path, locator="https://host.xz/j.git", project=True)
     )
@@ -93,7 +93,7 @@ def test_what_a_recipe_answers_is_returned_rather_than_refused(tmp_path):
     assert recipe.require_project_directory() == str(tmp_path / "@json")
 
 
-def test_a_recipe_names_the_declaration_that_answered(tmp_path):
+def test_a_recipe_names_the_declaration_it_was_resolved_from(tmp_path):
     # One long until a recipe can be a delta on another, and the chain is what
     # a resolution records.
     declared = declaration(tmp_path, project=True)
@@ -102,13 +102,13 @@ def test_a_recipe_names_the_declaration_that_answered(tmp_path):
     assert Recipe.resolve(declared).served_by is declared
 
 
-def test_an_identity_naming_a_mirror_is_answered_by_that_mirror(tmp_path):
+def test_an_identity_naming_a_mirror_resolves_to_that_mirror(tmp_path):
     identity = SourceId.parse("@json@nlohmann@gitlab.com")
 
     assert mirrored(tmp_path).locator_for(identity) == GITLAB
 
 
-def test_an_identity_naming_no_host_is_answered_by_the_primary(tmp_path):
+def test_an_identity_naming_no_host_resolves_to_the_primary(tmp_path):
     # It contradicts nothing, therefore it matches the mirror too: the declared
     # order is the whole of what decides, not a tiebreak.
     recipe = mirrored(tmp_path)
@@ -117,7 +117,7 @@ def test_an_identity_naming_no_host_is_answered_by_the_primary(tmp_path):
     assert recipe.locator_for(SourceId.parse("@json@nlohmann")) == GITHUB
 
 
-def test_an_identity_every_locator_contradicts_is_answered_by_none(tmp_path):
+def test_an_identity_every_locator_contradicts_resolves_to_none(tmp_path):
     identity = SourceId.parse("@json@somefork@github.com")
 
     assert mirrored(tmp_path).locator_for(identity) == ""

@@ -8,7 +8,7 @@ Resoved once to allow asking for anything afterwards.
 
 It's a lazy view over one or more cookbooks, because it can hold a chain of overriding
 recipes. In such case, each declared recipe in the chain can be considered as a delta
-holding an answer to a query. The most derived recipe holding the answer always wins.
+holding what a query looks for. The most derived recipe holding it always wins.
 """
 
 from dataclasses import dataclass
@@ -34,12 +34,12 @@ class Recipe:
 
     @classmethod
     def resolve(cls, declared):
-        """Make the recipe one declaration answers with."""
+        """Make the recipe of one declaration."""
         return cls(chain=(declared,))
 
     @property
     def served_by(self):
-        """The declaration answering the lookup."""
+        """The declaration this recipe was resolved from."""
         return self.chain[0]
 
     @property
@@ -89,7 +89,7 @@ class Recipe:
         return first(declaration.project_directory for declaration in self.chain)
 
     def __bool__(self) -> bool:
-        """Does this recipe answer anything a caller can use?"""
+        """Does this recipe hold anything a caller can use?"""
         return bool(self.locators or self.project_directory)
 
     def describe_chain(self) -> str:

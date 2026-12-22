@@ -2,10 +2,10 @@
 Getting a source into a directory, whichever way that source is obtained.
 
 A Fetcher is made for one source in one place: it holds the path it works in, the
-source it works from and the policy it works under, and answers two questions:
-`populate` for a directory that holds nothing yet? `refresh` for one that already
-holds an earlier state of the same source? Both hand back a `Fetched` naming what
-the directory ended up with.
+source it works from and the policy it works under, with two ways in: `populate`
+for a directory that holds nothing yet, and `refresh` for one that already holds an
+earlier state of the same source. Both hand back a `Fetched` naming what the
+directory ended up with.
 
 Which Fetcher a source gets is the source's own business: `fetcher_for` reads its
 type. A source obtained some other way; another version control system, an
@@ -22,7 +22,7 @@ from golemcpp.golem.source import SOURCE_TYPE_DIRECTORY
 
 
 class Fetcher:
-    """The shape every way of obtaining a source answers to."""
+    """The shape every way of obtaining a source takes."""
 
     def __init__(self, path, source, policy):
         self.path = path

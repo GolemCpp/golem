@@ -24,7 +24,7 @@ from golemcpp.golem.recipe_manifest import RecipeManifest
 class DeclaredRecipe:
     """One recipe directory, read."""
 
-    # Where the directory is, which cookbook holds it, and the rung it answers
+    # Where the directory is, which cookbook holds it, and the rung it serves
     # at. The rung is a SourceId.
     directory: str = ""
     cookbook: object = None

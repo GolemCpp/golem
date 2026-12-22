@@ -214,7 +214,7 @@ def test_a_subtree_lock_holds_the_values_its_entry_was_resolved_for():
     assert below_b.resolved_for == {"osystem": "linux", "link": "shared"}
 
 
-def test_a_lock_answers_for_what_it_and_its_dependencies_are_conditioned_on():
+def test_a_lock_is_resolved_for_what_it_and_its_dependencies_are_conditioned_on():
     lock, b, *_ = make_chain()
     lock.add(conditioned_on(b, "link", "variant"))
 

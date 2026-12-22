@@ -213,7 +213,7 @@ class ResourceManager:
         Make the Source of an item, from what it asked for and what that
         resolved to.
 
-        Every kind answers `requested_source()` and `resolved_version()`,
+        Every kind defines `requested_source()` and `resolved_version()`,
         therefore none overrides this.
         """
         return item.requested_source().resolved_at(item.resolved_version())

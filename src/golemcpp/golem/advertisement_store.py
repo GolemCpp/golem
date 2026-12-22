@@ -76,8 +76,8 @@ def path_for(url) -> str:
 
     Named by `locator.generate_id`, so every spelling of one repository reads one
     file, the way they already share one cache root. A url naming no repository
-    answers empty: resolving it fails on its own, and it fails the same either
-    way.
+    reads as empty, since resolving it fails on its own and it fails the same
+    either way.
     """
     directory = directory_in_use()
     if not directory:

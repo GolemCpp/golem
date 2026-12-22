@@ -53,7 +53,7 @@ class VersionResolver:
     ) -> ResolvedVersion:
         """
         Resolve the version of a `RequestedSource`, unless the resolution
-        given already answers.
+        given already holds one.
 
         With `require_revision`, a commit is mandatory: not finding one raises.
 
@@ -66,7 +66,7 @@ class VersionResolver:
         resolved = VersionResolver.resolve(requested)
         if require_revision and not resolved.revision:
             raise RuntimeError(
-                "no commit of '{}' answers version '{}'".format(
+                "no commit of '{}' matches version '{}'".format(
                     requested.locator, requested.version
                 )
             )
@@ -78,7 +78,7 @@ class VersionResolver:
         """
         Resolve what a `RequestedSource` asks for, returning a `ResolvedVersion`.
 
-        The remote is asked once, then answers in five steps:
+        The remote is asked once, and the answer is read in five steps:
 
         1. No version: the latest semver version tag, or the default branch where the
         repository publishes none. Asking for nothing is asking for what a consumer
@@ -115,7 +115,7 @@ class VersionResolver:
             revision = advertisement.revision_of(HEAD_VERSION)
             if not advertisement.head_reference or not revision:
                 raise RuntimeError(
-                    "nothing in '{}' answers version '{}'".format(url, version)
+                    "nothing in '{}' matches version '{}'".format(url, version)
                 )
             return ResolvedVersion(
                 reference=advertisement.head_reference, revision=revision
@@ -137,7 +137,7 @@ class VersionResolver:
         if Version.parse_git_hash(version):
             return ResolvedVersion(reference=version, revision=version)
 
-        raise RuntimeError("nothing in '{}' answers version '{}'".format(url, version))
+        raise RuntimeError("nothing in '{}' matches version '{}'".format(url, version))
 
     @staticmethod
     def find_version(versions, ver):

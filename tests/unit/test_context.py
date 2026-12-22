@@ -601,7 +601,7 @@ def test_vs_platform_refuses_an_arch_visual_studio_cannot_build(arch):
         context.vs_platform()
 
 
-def test_the_target_is_unavailable_until_a_compiler_has_answered():
+def test_the_target_is_unavailable_until_the_architecture_is_resolved():
     context = make_runtime_context()
     # The option's declared default: present, and holding nothing yet.
     context.context.options.resolved_arch = None
@@ -2403,7 +2403,7 @@ def test_an_export_with_no_library_may_name_its_implicit_target():
     context.refuse_an_export_target_no_library_builds()
 
 
-def test_an_export_with_no_library_names_no_other_target():
+def test_an_export_declaring_a_target_its_library_never_builds_is_refused():
     # The implicit library builds that one target and no other.
     context = make_view_context(exports=[("hdr", ["other"])])
 
@@ -2854,16 +2854,16 @@ def make_settling_context():
     return Context.__new__(Context)
 
 
-def make_answer(reference="v3.12.0", revision=SETTLED_REVISION):
+def make_adopted_resolution(reference="v3.12.0", revision=SETTLED_REVISION):
     """What an earlier resolve in the tree landed on, as a lock entry holds it."""
     return BuildResolution(
         version=ResolvedVersion(reference=reference, revision=revision)
     )
 
 
-def test_a_request_already_answered_is_not_resolved_again(monkeypatch):
-    # An ancestor or an earlier sibling asked the same source at the same
-    # version: the answer is adopted, and Git is not asked again.
+def test_a_request_handed_a_resolution_is_not_resolved_again(monkeypatch):
+    # An ancestor or an earlier sibling asked the same source at the same version,
+    # therefore its resolution is adopted and Git is not asked again.
     dependency = declare_dependency(
         name="json", repository="https://host/json.git", version="^3.0.0"
     )
@@ -2871,7 +2871,7 @@ def test_a_request_already_answered_is_not_resolved_again(monkeypatch):
     monkeypatch.setattr(Dependency, "resolve", lambda self: queried.append(self.name))
 
     make_settling_context().settle_dependency(
-        dependency, make_answer(), allow_resolve=True
+        dependency, make_adopted_resolution(), allow_resolve=True
     )
 
     assert queried == []
@@ -2879,7 +2879,7 @@ def test_a_request_already_answered_is_not_resolved_again(monkeypatch):
     assert dependency.resolved.version.revision == SETTLED_REVISION
 
 
-def test_a_request_nobody_answered_is_resolved(monkeypatch):
+def test_a_request_handed_no_resolution_is_resolved(monkeypatch):
     dependency = declare_dependency(
         name="json", repository="https://host/json.git", version="^3.0.0"
     )
@@ -2891,7 +2891,7 @@ def test_a_request_nobody_answered_is_resolved(monkeypatch):
     assert queried == ["json"]
 
 
-def test_a_request_the_lock_does_not_answer_stays_unresolved(monkeypatch):
+def test_a_request_the_lock_does_not_hold_stays_unresolved(monkeypatch):
     # What a build does with a declaration its lock never saw: nothing, so
     # `get_dep_build_location` is the one refusing it.
     dependency = declare_dependency(
