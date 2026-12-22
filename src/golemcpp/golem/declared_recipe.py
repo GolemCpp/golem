@@ -9,7 +9,6 @@ A **base** is a `DeclaredRecipe` that declares no override, it is self-sufficien
 A **delta** is a `DeclaredRecipe` that declares it overrides another recipe.
 """
 
-import hashlib
 import os
 from dataclasses import dataclass
 from dataclasses import field
@@ -17,20 +16,15 @@ from dataclasses import field
 from golemcpp.golem import locator as locator_module
 from golemcpp.golem import project_file
 from golemcpp.golem import recipe_manifest
-from golemcpp.golem import safe_part
+from golemcpp.golem import tree_digest
 from golemcpp.golem.recipe_manifest import RecipeManifest
-
-# Pieces that must be ignored when generating the digest of the recipe's content.
-# TODO: Make use of .gitignore, to make this a more general mechanism to ignore
-# undesired files and directories.
-NOT_IN_CONTENT_DIGEST = ("__pycache__",)
 
 
 @dataclass(frozen=True)
 class DeclaredRecipe:
     """One recipe directory, read."""
 
-    # Where the directory is, which cookbook holds it, and the rung it answers
+    # Where the directory is, which cookbook holds it, and the rung it serves
     # at. The rung is a SourceId.
     directory: str = ""
     cookbook: object = None
@@ -82,7 +76,7 @@ class DeclaredRecipe:
         A build in cache that depends on a recipe is uniquely identified by deriving
         its name from the recipe's content.
         """
-        return digest_directory(self.directory)
+        return tree_digest.digest_content(self.directory)
 
     @property
     def cookbook_revision(self) -> str:
@@ -133,29 +127,6 @@ class DeclaredRecipe:
             return ""
 
         return self.directory
-
-
-def digest_directory(directory: str) -> str:
-    """
-    Digest what a directory holds, each file by its path and by its bytes.
-
-    Walked in sorted order and with paths spelled one way.
-    """
-    recorded = []
-
-    for root, directories, filenames in os.walk(directory):
-        directories[:] = sorted(
-            name for name in directories if name not in NOT_IN_CONTENT_DIGEST
-        )
-
-        for filename in sorted(filenames):
-            path = os.path.join(root, filename)
-            with open(path, "rb") as filein:
-                content = hashlib.sha256(filein.read()).hexdigest()
-            relative = os.path.relpath(path, directory).replace(os.sep, "/")
-            recorded.append("{} {}".format(relative, content))
-
-    return safe_part.digest("\n".join(recorded))
 
 
 def is_relative(locator: str) -> bool:

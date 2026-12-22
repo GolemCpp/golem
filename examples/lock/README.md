@@ -12,7 +12,9 @@ hello-lock ─┤            ├─ formatter ── clock
             └── metrics ─┘
 ```
 
-Since `logger` and `metrics` ask for the `formatter` in exactly the same way, Golem resolves it once, builds it once, and both of them link that one build.
+Since `logger` and `metrics` ask for the exactly the same `formatter`, Golem resolves it once, builds it once, and both of them link that one build.
+
+They do not take the same thing out of it. `logger` declares `imports="formatter-loud"` and `metrics` declares no import at all, which asks the formatter for its default export.
 
 Note that if `formatter` was asked two different ways (e.g. another version, another `link`), then it would be two entries and two builds instead, which is a different scenario.
 
@@ -58,8 +60,8 @@ Each dependency was built in the cache, under its own key, its own build profile
 ```text
 cache/<key>/linux~x86_64~gcc-15.2.0~sh~d~st~d/<built>/
 ├── golem/
-│   └── asked/
-│       └── golemfile.lock     what this build was asked, its own subtree of the tree above
+│   └── resolution/
+│       └── golemfile.lock     what this build was resolved against, its own subtree of the tree above
 ├── bin/
 ├── include/
 └── exports/

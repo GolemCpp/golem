@@ -326,7 +326,7 @@ class SourceId:
         first.
 
         Probing drops the last field, which is how a recipe named at
-        `@json@nlohmann@github.com` answers a project cloned over ssh. A
+        `@json@nlohmann@github.com` is what a project cloned over ssh composes to. A
         trailing empty field is never spelled, therefore an identity with one
         has fewer than four rungs: `@repo@@host.xz` drops straight to `@repo`.
         """

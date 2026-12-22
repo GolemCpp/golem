@@ -60,7 +60,7 @@ def test_a_path_is_refused_as_a_settled_locator():
     assert "resolved against a project first" in str(error.value)
 
 
-def test_an_empty_locator_names_nothing():
+def test_an_empty_locator_is_empty_however_it_is_made():
     assert not Locator()
     assert Locator() == Locator("")
     assert str(Locator()) == ""
@@ -84,7 +84,7 @@ def test_equality_is_between_locators_only():
     assert Locator("https://host/r.git") != "https://host/r.git"
 
 
-def test_a_file_url_names_a_local_path(tmp_path):
+def test_a_file_url_is_a_local_path(tmp_path):
     locator = Locator(tmp_path.resolve().as_uri())
 
     assert locator.is_local() is True
@@ -92,7 +92,7 @@ def test_a_file_url_names_a_local_path(tmp_path):
     assert locator.is_existing_directory() is True
 
 
-def test_a_local_path_that_is_not_there_names_no_directory(tmp_path):
+def test_a_local_path_is_given_whether_or_not_the_directory_exists(tmp_path):
     locator = Locator((tmp_path / "absent").resolve().as_uri())
 
     assert locator.get_local_path() == str(tmp_path / "absent")

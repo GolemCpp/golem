@@ -1,5 +1,7 @@
 import subprocess
 import pickle
+from golemcpp.golem import export_selection
+from golemcpp.golem import export_selection_record
 from golemcpp.golem import helpers
 from golemcpp.golem.configuration import Configuration
 from golemcpp.golem.condition_expression import ConditionExpression
@@ -61,11 +63,17 @@ class Dependency(Configuration):
     ):
         super(Dependency, self).__init__(type="library", **kwargs)
         self.name = "" if name is None else name
-        # Which of the dependency's exports are wanted, empty when the name
-        # says it. Only this leaves the project file: `name` labels the
-        # declaration locally, where an import is spelled in the dependency's
-        # own vocabulary and names something it exports.
+
+        # Which of the dependency's exports are wanted.
         self.imports = helpers.parameter_to_list(imports)
+
+        # What is selected out of the dependency's exports by the consumers in a lock.
+        #
+        # Not meant to be used when `imports` and `targets` are defined, because they
+        # correspond to what one consumer selected in a project, whereas `selections`
+        # is meant to hold what multiple consumers selected in a dependency tree.
+        self.selections = None
+
         # A dependency comes from one of three mutually-exclusive sources: a
         # git `repository` (cloned), a local `directory` (copied as-is), or a
         # `location` naming either in one field, spelling its kind or leaving
@@ -78,14 +86,75 @@ class Dependency(Configuration):
         self.version_regex = "" if version_regex is None else version_regex
         self.resolved = DependencyResolution()
         self.shallow = shallow
+
         # Where this dependency lives in the caches, once a DependencyManager has
         # worked it out. Not part of serialized_members, so a dependency restored
         # from an export comes back without one.
         self.cached_resource = None
         self.dynamically_added = False
+
         # Implied by a `deps=` entry that matches no dependency declaration in the
         # project. Recomputed on every command rather than serialized.
         self.implicit = False
+
+    @classmethod
+    def from_lock_entry(cls, entry, arrows) -> "Dependency":
+        """
+        Make a dependency from the lock entry and what the consumers select from it.
+
+        An entry records how a dependency is built, whereas an arrow records what one
+        consumer selected out of it.
+
+        `shallow` is absent from a lock, since it only changes how much of a source a
+        fetch takes and the source is already in the cache.
+        """
+        request = entry.request
+
+        # The version sits inside the location a request records.
+        _, version = source_location.split_version(request.location)
+
+        selections = export_selection_record.ExportSelectionRecord.from_arrows(arrows)
+
+        dependency = cls(
+            # The name a golemfile gave it is local to that file and absent from
+            # the lock, so the identity's own name labels it in a message.
+            name=str(entry.resolved.identity.name) if entry.resolved.identity else "",
+            location=request.location,
+            version=version,
+            version_regex=request.version_regex,
+            imports=selections.list_imports(),
+            targets=selections.list_targets(),
+            link=[request.link] if request.link else None,
+            runtime_link=[request.runtime_link] if request.runtime_link else None,
+            runtime_variant=(
+                [request.runtime_variant] if request.runtime_variant else None
+            ),
+            variant=[request.variant] if request.variant else None,
+        )
+
+        dependency.resolved = entry.resolved.to_dependency_resolution()
+        dependency.selections = selections
+
+        return dependency
+
+    def list_selections(self):
+        """
+        List what the consumers of this dependency selected out of it.
+        """
+        if self.selections is not None:
+            return self.selections
+
+        return export_selection_record.ExportSelectionRecord(
+            selections=(
+                export_selection.ExportSelection(
+                    imports=tuple(self.imports), targets=tuple(self.targets)
+                ),
+            )
+        )
+
+    def has_an_empty_selection(self) -> bool:
+        """Whether one of the consumers selected nothing."""
+        return self.list_selections().holds_an_empty_one()
 
     def __str__(self):
         return helpers.print_obj(self)
@@ -305,9 +374,6 @@ class Dependency(Configuration):
             )
 
         self.version = requested_version
-
-    def is_non_git_directory(self):
-        return self.resolved.kind == source.SOURCE_TYPE_DIRECTORY
 
     def resolve(self):
         resolved = VersionResolver.resolve_requested(

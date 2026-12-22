@@ -492,13 +492,53 @@ class CacheManager:
         self.check_identity(cached_resource)
 
         with cache_lock.locked_once_free(cached_resource.lock_path):
-            self.record_manifest(cached_resource, fetched=refresh(cached_resource.path))
+            # First read the manifest, only then refresh the content that can change
+            # the manifest.
+            recorded = self.read_manifest_fetched(cached_resource)
+            fetched = refresh(cached_resource.path)
+
+            self.remove_builds_of_a_former_content(cached_resource, recorded, fetched)
+
+            self.record_manifest(cached_resource, fetched=fetched)
 
         # TODO: Add a try catch like guard_install to recover or trigger a fallback
         # mechanism when it fails. Ideas are: removing the source, or running a hook
         # function to let the derived manager define how to recover.
 
         return cached_resource.path
+
+    def remove_builds_of_a_former_content(
+        self, cached_resource, recorded, fetched
+    ) -> None:
+        """
+        Remove every build if the source changed.
+
+        Builds are tied to a specific source. If this source changes, because of a
+        directory copy drifting with its edited origin, then the previous builds
+        aren't consistent with the source anymore. They must be removed.
+        """
+        if not recorded.content or not fetched.content:
+            # No content digest (recorded or fetched) means the source changes aren't
+            # tracked, because a revision keeps the content pinned. A content digest
+            # involves a directory copy where no revision is possible.
+            return
+
+        if recorded.content == fetched.content:
+            # No content change found
+            return
+
+        build_profiles = self.scan_build_profiles(cached_resource, compute_size=False)
+        if not build_profiles:
+            # No previous build profile found
+            return
+
+        print(
+            "Content of {} changed, removing {} build profile(s)".format(
+                cached_resource.cache_key, len(build_profiles)
+            )
+        )
+
+        self.remove_levels(build_profiles)
 
     @staticmethod
     def check_identity(cached_resource) -> None:

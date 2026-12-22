@@ -9,7 +9,13 @@ import json
 from waflib.Tools import msvc
 
 from golemcpp.golem.resource_manager import ResourceManager
+from golemcpp.golem import export_selection
+from golemcpp.golem import export_selection_record
 from golemcpp.golem.build_resolution import BuildResolution
+from golemcpp.golem.dependency_resolution import DependencyResolution
+from golemcpp.golem.directory_fetcher import DirectoryFetcher
+from golemcpp.golem.fetch_policy import FetchPolicy
+from golemcpp.golem.fetched import Fetched
 from golemcpp.golem.resolved_version import ResolvedVersion
 from golemcpp.golem import safe_part
 from golemcpp.golem import (
@@ -287,11 +293,12 @@ def make_runtime_context(
     is a different case and only a request may emit selecting flags.
     """
     context = Context.__new__(Context)
-    # All three are set by Context.__init__, which building through __new__
+    # All of these are set by Context.__init__, which building through __new__
     # skips. A build resolves nothing, so no cookbook is ever consulted.
     context.project = None
     context.settings = None
     context.deps_resolve = False
+    context.deps_built = {}
     context.context = SimpleNamespace(
         options=SimpleNamespace(
             variant=variant,
@@ -304,6 +311,7 @@ def make_runtime_context(
             compile_commands=False,
             vscode=False,
             clangd=False,
+            exports="",
         ),
         # What a configure leaves behind, so the compiler is composed by the
         # code under test rather than stubbed.
@@ -593,7 +601,7 @@ def test_vs_platform_refuses_an_arch_visual_studio_cannot_build(arch):
         context.vs_platform()
 
 
-def test_the_target_is_unavailable_until_a_compiler_has_answered():
+def test_the_target_is_unavailable_until_the_architecture_is_resolved():
     context = make_runtime_context()
     # The option's declared default: present, and holding nothing yet.
     context.context.options.resolved_arch = None
@@ -941,6 +949,7 @@ def stub_dependency_manager(
             get_cached_resource=lambda dep: cached_dep,
             install=install,
             lock_resource=lock_resource,
+            read_fetched=lambda cached_resource: Fetched(),
         ),
     )
 
@@ -952,10 +961,14 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
     context.get_dep_build_location = lambda dep: "/tmp/repo/build"
     context.make_requested_build_for = lambda dep: SimpleNamespace(id="deadbeef")
     context.get_pending_lock_path = (
-        lambda: "/tmp/build/golem/asked/golemfile.lock.pending"
+        lambda: "/tmp/build/golem/resolution/golemfile.lock.pending"
     )
     context.get_resolve_directory = lambda: "/tmp/build/golem/resolve"
     context.get_only_update_dependencies_regex = lambda: ""
+    # Where this project wrote what its consumers selected out of the dependency.
+    context.write_dep_selections = (
+        lambda dep: "/tmp/build/golem/selections/deadbeef.json"
+    )
     # The cache options forwarded to the dependency sub-build are the flags the
     # settings spell, so the sub-build reaches the same caches with the same layout.
     project_dir = absolute_path("tmp", "project")
@@ -979,7 +992,9 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
         link=None,
         variant=None,
         shallow=False,
-        resolved=ResolvedVersion(reference="1.0.0", revision="cafebabe"),
+        resolved=DependencyResolution(
+            version=ResolvedVersion(reference="1.0.0", revision="cafebabe")
+        ),
         imports=["demo"],
         targets=[],
     )
@@ -1006,7 +1021,8 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
         "--build-dir={}".format(os.path.join("/tmp/build/golem/resolve", "deadbeef"))
         in calls[0]
     )
-    assert "--lock=/tmp/build/golem/asked/golemfile.lock.pending" in calls[0]
+    assert "--lock=/tmp/build/golem/resolution/golemfile.lock.pending" in calls[0]
+    assert "--selections=/tmp/build/golem/selections/deadbeef.json" in calls[0]
     assert "--export" in calls[0]
     assert not any(arg.startswith("--export=") for arg in calls[0])
     assert not any(arg.startswith("--resolved-dependencies") for arg in calls[0])
@@ -1048,9 +1064,15 @@ def test_a_miss_refuses_a_read_only_cache_location(monkeypatch):
         name="demo",
         get_display_name=lambda: "demo",
         resolve=lambda: None,
-        is_non_git_directory=lambda: False,
+        resolved=DependencyResolution(kind="git"),
         imports=[],
         targets=[],
+        link=[],
+        runtime_link=[],
+        runtime_variant=[],
+        variant=[],
+        version_regex="",
+        requested_location=lambda: "git+https://github.com/example/demo.git#^1.0.0",
     )
 
     with pytest.raises(RuntimeError, match="read-only cache location /shared/cache"):
@@ -1059,14 +1081,30 @@ def test_a_miss_refuses_a_read_only_cache_location(monkeypatch):
 
 def make_dep_for_a_build():
     """Make the least a dependency needs to reach dep_command's build branch."""
-    return SimpleNamespace(
+    dep = SimpleNamespace(
         name="demo",
         get_display_name=lambda: "demo",
         resolve=lambda: None,
-        is_non_git_directory=lambda: False,
+        resolved=DependencyResolution(kind="git"),
         imports=[],
         targets=[],
+        link=[],
+        runtime_link=[],
+        runtime_variant=[],
+        variant=[],
+        version_regex="",
+        requested_location=lambda: "git+https://github.com/example/demo.git#^1.0.0",
     )
+    # The selection Dependency.list_selections makes for a declaration, one of
+    # what it imports and the targets it names.
+    dep.list_selections = lambda: export_selection_record.ExportSelectionRecord(
+        selections=(
+            export_selection.ExportSelection(
+                imports=tuple(dep.imports), targets=tuple(dep.targets)
+            ),
+        )
+    )
+    return dep
 
 
 def run_dep_command_for_a_build(monkeypatch, answers):
@@ -1076,10 +1114,10 @@ def run_dep_command_for_a_build(monkeypatch, answers):
     stub_dependency_manager(monkeypatch, context)
     monkeypatch.setattr(golem_context.Logs, "warn", lambda *args, **kwargs: None)
 
-    asked = list(answers)
-    context.read_build_readiness = lambda dep, command: asked.pop(0)
+    remaining = list(answers)
+    context.read_build_readiness = lambda dep, command: remaining.pop(0)
     context.get_dep_build_location = lambda dep: "/tmp/built"
-    context.write_asked_record = lambda dep, path: None
+    context.write_resolution_record = lambda dep, path: None
     context.use_dep = lambda config, dep: None
 
     built = []
@@ -1089,13 +1127,63 @@ def run_dep_command_for_a_build(monkeypatch, answers):
         config=None, dep=make_dep_for_a_build(), command="build", enable_env=True
     )
 
-    return built, asked
+    return built, remaining
+
+
+def test_walking_one_dependency_three_times_builds_it_once(monkeypatch):
+    # A build command walks its dependencies once per configuration it holds, so
+    # a second invocation under the walk would write the same files.
+    context = make_runtime_context(runtime_variant="release")
+    context.deps_resolve = False
+    stub_dependency_manager(monkeypatch, context)
+    monkeypatch.setattr(golem_context.Logs, "warn", lambda *args, **kwargs: None)
+    context.read_build_readiness = lambda dep, command: golem_context.BuildReadiness(
+        needs_building=True, missing_artifacts=["libdemo.a"]
+    )
+    context.get_dep_build_location = lambda dep: "/tmp/built"
+    context.write_resolution_record = lambda dep, path: None
+    context.use_dep = lambda config, dep: None
+    built = []
+    context.run_dep_command = lambda dep, command: built.append(command)
+
+    for _ in range(3):
+        context.dep_command(
+            config=None, dep=make_dep_for_a_build(), command="build", enable_env=True
+        )
+
+    assert built == ["build"]
+
+
+def test_a_build_runs_again_for_a_selection_it_did_not_cover(monkeypatch):
+    # The walk alone, with no root-driven pass to build the union first. The root's
+    # golemfile can name an import the lock was resolved without, therefore the walk
+    # selects what no build covered.
+    context = make_runtime_context(runtime_variant="release")
+    context.deps_resolve = False
+    stub_dependency_manager(monkeypatch, context)
+    monkeypatch.setattr(golem_context.Logs, "warn", lambda *args, **kwargs: None)
+    context.read_build_readiness = lambda dep, command: golem_context.BuildReadiness(
+        needs_building=True
+    )
+    context.get_dep_build_location = lambda dep: "/tmp/built"
+    context.write_resolution_record = lambda dep, path: None
+    context.use_dep = lambda config, dep: None
+    built = []
+    context.run_dep_command = lambda dep, command: built.append(command)
+
+    for targets in (["tools"], ["samples"], ["tools"]):
+        dep = make_dep_for_a_build()
+        dep.targets = targets
+        context.dep_command(config=None, dep=dep, command="build", enable_env=True)
+
+    # The third repeats the first, which the first build covered.
+    assert built == ["build", "build"]
 
 
 def test_a_build_already_done_once_the_root_is_locked_is_not_run(monkeypatch):
     # Another golem built what this one waited for. The gap that sent it to wait
     # is filled by the time it gets the lock, so there is nothing left to run.
-    built, asked = run_dep_command_for_a_build(
+    built, remaining = run_dep_command_for_a_build(
         monkeypatch,
         [
             golem_context.BuildReadiness(
@@ -1106,11 +1194,11 @@ def test_a_build_already_done_once_the_root_is_locked_is_not_run(monkeypatch):
     )
 
     assert built == []
-    assert asked == []
+    assert remaining == []
 
 
 def test_a_build_still_missing_once_the_root_is_locked_is_run(monkeypatch):
-    built, asked = run_dep_command_for_a_build(
+    built, remaining = run_dep_command_for_a_build(
         monkeypatch,
         [
             golem_context.BuildReadiness(needs_building=True),
@@ -1119,7 +1207,7 @@ def test_a_build_still_missing_once_the_root_is_locked_is_run(monkeypatch):
     )
 
     assert built == ["build"]
-    assert asked == []
+    assert remaining == []
 
 
 def test_run_dep_command_refreshes_the_repository_only_when_building(monkeypatch):
@@ -1139,6 +1227,7 @@ def test_run_dep_command_refreshes_the_repository_only_when_building(monkeypatch
         context.get_pending_lock_path = lambda: "/tmp/lock.pending"
         context.get_resolve_directory = lambda: "/tmp/resolve"
         context.get_only_update_dependencies_regex = lambda: ""
+        context.write_dep_selections = lambda dep: "/tmp/selections/deadbeef.json"
         context.settings = get_settings(
             project_dir=absolute_path("tmp", "project"),
             options=SimpleNamespace(cache_directory=absolute_path("tmp", "cache")),
@@ -1155,7 +1244,9 @@ def test_run_dep_command_refreshes_the_repository_only_when_building(monkeypatch
                 link=None,
                 variant=None,
                 shallow=False,
-                resolved=ResolvedVersion(reference="1.0.0", revision="cafebabe"),
+                resolved=DependencyResolution(
+                    version=ResolvedVersion(reference="1.0.0", revision="cafebabe")
+                ),
                 imports=["demo"],
                 targets=[],
             ),
@@ -1197,7 +1288,7 @@ def test_directory_dependency_is_detected_as_non_git(tmp_path):
 
     dependency.update_source(str(tmp_path))
 
-    assert dependency.is_non_git_directory()
+    assert dependency.resolved.kind == "directory"
     assert detect_kind(Locator(dependency.directory)) == "directory"
 
 
@@ -1659,7 +1750,7 @@ def test_a_project_file_read_out_of_a_recipe_anchors_on_the_project(tmp_path):
     assert str(resolved.identity) != generate_id(str(recipe / "third-party"))
 
 
-def make_defaults_context(*, declared, asked_for_defaults):
+def make_defaults_context(*, declared, selects_nothing):
     """A context that can resolve its project's default exports."""
     context = Context.__new__(Context)
     project = Project(project_dir="/proj")
@@ -1672,40 +1763,67 @@ def make_defaults_context(*, declared, asked_for_defaults):
     if declared is not None:
         project.default(exports=declared)
     context.project = project
+    # A consumer selecting nothing is what the defaults answer, where a plain build
+    # reaches the same functions with nobody selecting.
+    context.selections = export_selection_record.ExportSelectionRecord(
+        selections=((export_selection.ExportSelection(),) if selects_nothing else ())
+    )
     context.context = SimpleNamespace(
-        options=SimpleNamespace(
-            targets="", exports="", use_default_exports=asked_for_defaults
-        )
+        options=SimpleNamespace(exports="", targets="", selections="")
     )
     return context
 
 
 def test_the_defaults_are_every_export_when_the_project_declares_nothing():
-    context = make_defaults_context(declared=None, asked_for_defaults=True)
+    context = make_defaults_context(declared=None, selects_nothing=True)
 
-    assert context.resolve_asked_exports() == ["mylib", "internal"]
+    assert context.resolve_selected_exports() == ["mylib", "internal"]
 
 
-def test_nothing_narrows_when_the_defaults_were_not_asked_for():
+def test_nothing_narrows_when_no_selection_is_empty():
     # A plain `golem build` is untouched by a declaration.
-    context = make_defaults_context(declared=["mylib"], asked_for_defaults=False)
+    context = make_defaults_context(declared=["mylib"], selects_nothing=False)
 
-    assert context.resolve_asked_exports() == ["mylib", "internal"]
+    assert context.resolve_selected_exports() == ["mylib", "internal"]
 
 
-def test_the_declared_set_answers_when_the_defaults_are_asked_for():
-    context = make_defaults_context(declared=["mylib"], asked_for_defaults=True)
+def test_an_empty_selection_resolves_to_the_declared_set():
+    context = make_defaults_context(declared=["mylib"], selects_nothing=True)
 
-    assert context.resolve_asked_exports() == ["mylib"]
+    assert context.resolve_selected_exports() == ["mylib"]
+
+
+def test_an_empty_selection_adds_the_defaults_to_what_another_selected():
+    # Two consumers are one build, therefore the defaults answering one of them
+    # are added to the export the other selected instead of standing in for it.
+    context = make_defaults_context(declared=["mylib"], selects_nothing=True)
+    context.selections = export_selection_record.ExportSelectionRecord(
+        selections=(
+            export_selection.ExportSelection(),
+            export_selection.ExportSelection(imports=("internal",)),
+        )
+    )
+
+    assert context.resolve_selected_exports() == ["mylib", "internal"]
+    assert context.resolve_selected_targets() == ["mylib", "internal"]
+
+
+def test_a_selected_import_alone_leaves_the_defaults_out():
+    context = make_defaults_context(declared=["mylib"], selects_nothing=False)
+    context.selections = export_selection_record.ExportSelectionRecord(
+        selections=(export_selection.ExportSelection(imports=("internal",)),)
+    )
+
+    assert context.resolve_selected_exports() == ["internal"]
 
 
 def test_both_passes_narrow_through_the_same_filter():
     # An export takes its targets from the definition of the same name, so a
     # selection the two passes disagreed on would publish what nobody built.
-    context = make_defaults_context(declared=["mylib"], asked_for_defaults=True)
+    context = make_defaults_context(declared=["mylib"], selects_nothing=True)
 
-    assert context.resolve_asked_exports() == ["mylib"]
-    assert context.resolve_asked_targets() == ["mylib"]
+    assert context.resolve_selected_exports() == ["mylib"]
+    assert context.resolve_selected_targets() == ["mylib"]
 
 
 def make_manifest_context(*, declared=None):
@@ -1785,7 +1903,7 @@ def make_request_context():
     return Context.__new__(Context)
 
 
-def test_an_import_asks_for_the_targets_of_the_export_it_names():
+def test_an_import_resolves_to_the_targets_of_the_export_it_names():
     dep = Dependency(name="blob", imports="extra")
 
     assert make_request_context().make_target_requests(dep, BLOB_MANIFEST) == [
@@ -1793,7 +1911,7 @@ def test_an_import_asks_for_the_targets_of_the_export_it_names():
     ]
 
 
-def test_an_import_of_an_export_publishing_several_targets_asks_for_them_all():
+def test_an_import_resolves_to_every_target_the_export_publishes():
     # An export is a group, so naming it is naming its members; a request holds
     # targets alone, and never a name standing for a group of them.
     dep = Dependency(name="blob", imports="multi")
@@ -1804,7 +1922,7 @@ def test_an_import_of_an_export_publishing_several_targets_asks_for_them_all():
     ]
 
 
-def test_a_target_asks_for_the_export_building_it():
+def test_a_target_resolves_to_the_export_publishing_it():
     # The consumer names no import, so the export comes from the manifest --
     # which is what lets `name` be a label the dependency has never heard of.
     dep = Dependency(name="blob", targets=["extra"])
@@ -1815,8 +1933,8 @@ def test_a_target_asks_for_the_export_building_it():
 
 
 def test_an_import_and_a_target_are_added_rather_than_one_narrowing_the_other():
-    # Each means the same thing whether or not the other is written: the import
-    # asks for every target of its export, the target asks for itself.
+    # Each means the same thing whether or not the other is written. An import
+    # covers every target of its export, and a target covers itself.
     dep = Dependency(name="blob", imports="alpha", targets=["extra"])
 
     assert make_request_context().make_target_requests(dep, BLOB_MANIFEST) == [
@@ -1825,7 +1943,7 @@ def test_an_import_and_a_target_are_added_rather_than_one_narrowing_the_other():
     ]
 
 
-def test_naming_neither_asks_for_the_declared_defaults():
+def test_naming_neither_resolves_to_the_declared_defaults():
     dep = Dependency(name="blob")
 
     assert make_request_context().make_target_requests(dep, BLOB_MANIFEST) == [
@@ -1833,7 +1951,7 @@ def test_naming_neither_asks_for_the_declared_defaults():
     ]
 
 
-def test_naming_neither_asks_for_every_export_where_none_are_declared():
+def test_naming_neither_resolves_to_every_export_where_none_are_declared():
     manifest = ExportManifest(exports={"alpha": ["alpha"], "extra": ["extra"]})
 
     assert make_request_context().make_target_requests(
@@ -1907,23 +2025,43 @@ def test_a_manifest_holding_the_whole_request_is_missing_nothing():
     )
 
 
-def test_an_import_is_what_the_dependency_is_asked_to_build():
-    dep = Dependency(name="blob", imports="extra")
+def test_the_selections_of_every_consumer_are_written_under_the_project(tmp_path):
+    # One file per entry invoked, under the parent's own golem directory, since
+    # the arrows are the parent's and two parents share the build they invoke.
+    context = Context.__new__(Context)
+    context.make_golem_path = lambda path: str(tmp_path / path)
+    context.make_requested_build_for = lambda dep: SimpleNamespace(id="deadbeef")
+    dep = Dependency(name="blob")
+    dep.selections = export_selection_record.ExportSelectionRecord(
+        selections=(
+            export_selection.ExportSelection(imports=("alpha",)),
+            export_selection.ExportSelection(),
+        )
+    )
 
-    assert make_request_context().make_dep_request_options(dep) == ["--exports=extra"]
+    path = context.write_dep_selections(dep)
+
+    assert path == str(tmp_path / "selections" / "deadbeef.json")
+    assert export_selection_record.ExportSelectionRecord.read(path) == dep.selections
 
 
-def test_a_target_is_asked_for_by_name_because_the_child_finds_its_export():
-    dep = Dependency(name="blob", targets=["extra", "alpha"])
+def test_no_module_index_is_promised_where_the_build_wrote_none(tmp_path):
+    # Waf writes one from the modmap task of a target holding module interfaces
+    # and deletes it where there is none, so a target declaring no module would
+    # promise a file a consumer then waits for on every pass.
+    context = Context.__new__(Context)
 
-    assert make_request_context().make_dep_request_options(dep) == [
-        "--targets=extra,alpha"
-    ]
+    assert context.find_module_index_artifacts(str(tmp_path / "bin" / "demo")) == []
 
 
-def test_naming_neither_asks_the_dependency_for_its_defaults():
-    assert make_request_context().make_dep_request_options(Dependency(name="blob")) == [
-        "--use-default-exports"
+def test_the_module_index_a_build_wrote_is_promised(tmp_path):
+    context = Context.__new__(Context)
+    (tmp_path / "bin").mkdir()
+    written = tmp_path / "bin" / "demo.modules.json"
+    written.write_text("{}", encoding="utf-8")
+
+    assert context.find_module_index_artifacts(str(tmp_path / "bin" / "demo")) == [
+        str(written)
     ]
 
 
@@ -1961,7 +2099,7 @@ def test_a_definition_building_one_target_is_handed_to_waf():
     )
 
 
-def test_a_target_of_the_imported_export_is_asked_for_once():
+def test_a_target_of_an_imported_export_is_requested_once():
     # The import expands to the same pair the target names, so the overlap
     # collapses rather than reading one configuration twice.
     dep = Dependency(name="blob", imports="alpha", targets=["alpha"])
@@ -1979,17 +2117,6 @@ def test_one_target_of_an_imported_export_does_not_narrow_the_import():
     assert make_request_context().make_target_requests(dep, BLOB_MANIFEST) == [
         ("multi", "one"),
         ("multi", "two"),
-    ]
-
-
-def test_imports_and_targets_travel_in_options_of_their_own():
-    # A script is handed the targets alone, so an export name among them would
-    # read as one more thing to build.
-    dep = Dependency(name="blob", imports="alpha", targets=["alpha"])
-
-    assert make_request_context().make_dep_request_options(dep) == [
-        "--exports=alpha",
-        "--targets=alpha",
     ]
 
 
@@ -2052,7 +2179,7 @@ def test_two_declarations_naming_one_source_both_survive_a_fold():
     assert second.imports == ["onlyheaders"] and second.targets == []
 
 
-def test_a_fold_asks_for_what_both_entries_asked_for():
+def test_a_fold_keeps_what_both_declarations_selected():
     kept = make_declared_dependency("a", "file:///a", imports=["x"], targets=["one"])
 
     Context.merge_dependency_requests(
@@ -2063,15 +2190,16 @@ def test_a_fold_asks_for_what_both_entries_asked_for():
     assert kept.targets == ["one", "two"]
 
 
-def test_folding_an_entry_asking_for_nothing_asks_for_the_defaults():
-    # No list spells "the defaults", so the merged entry names nothing either
-    # rather than keeping a narrowing the folded entry never asked for.
+def test_folding_an_entry_selecting_nothing_keeps_what_the_other_selected():
+    # A declaration naming nothing asks for the defaults, which add to what the
+    # other named instead of clearing it: both consumers are served by one build.
     kept = make_declared_dependency("a", "file:///a", imports=["x"], targets=["one"])
 
     Context.merge_dependency_requests(kept, make_declared_dependency("b", "file:///a"))
 
-    assert kept.imports == []
-    assert kept.targets == []
+    assert kept.imports == ["x"]
+    assert kept.targets == ["one"]
+    assert kept.has_an_empty_selection()
 
 
 def test_a_fold_keeps_a_full_clone_over_a_shallow_one():
@@ -2117,7 +2245,7 @@ def test_a_task_named_after_another_task_target_is_not_a_duplicate():
 def test_a_target_is_looked_up_among_targets_and_never_among_task_names():
     # Which option a name arrived in says where to look it up, and a search
     # reading task names first would answer the task and narrow nothing.
-    context = make_asked_context(targets="multi")
+    context = make_selection_context(targets="multi")
     context.project.library(name="other", targets=["multi"])
 
     task = context.get_task_from_target("multi", context.project.definitions)
@@ -2128,12 +2256,12 @@ def test_a_target_is_looked_up_among_targets_and_never_among_task_names():
 def test_an_export_is_resolved_to_the_targets_it_publishes():
     # An export name never reaches a lookup: the request is resolved to targets
     # against the project, and only targets are looked up afterwards.
-    context = make_asked_context(exports="multi")
+    context = make_selection_context(exports="multi")
 
-    assert context.resolve_asked_targets() == ["alpha", "beta"]
+    assert context.resolve_selected_targets() == ["alpha", "beta"]
 
 
-def make_asked_context(*, exports="", targets=""):
+def make_selection_context(*, exports="", targets="", selections=None):
     context = Context.__new__(Context)
     project = Project(project_dir="/proj")
     project.library(name="multi", targets=["alpha", "beta"])
@@ -2141,20 +2269,54 @@ def make_asked_context(*, exports="", targets=""):
     project.export(name="headers", header_only=True)
     project.normalize()
     context.project = project
-    context.context = SimpleNamespace(
-        options=SimpleNamespace(
-            exports=exports, targets=targets, export="", use_default_exports=False
+    if selections is None:
+        selections = (
+            export_selection.ExportSelection(
+                imports=tuple(exports.split(",")) if exports else (),
+                targets=tuple(targets.split(",")) if targets else (),
+            ),
         )
+    context.selections = export_selection_record.ExportSelectionRecord(
+        selections=selections
+    )
+    context.context = SimpleNamespace(
+        options=SimpleNamespace(exports="", targets="", export="", selections="")
     )
     return context
 
 
-def test_the_exports_asked_for_are_what_the_exports_option_names():
-    assert make_asked_context(exports="multi").resolve_asked_exports() == ["multi"]
+def test_the_exports_a_user_selected_add_to_what_the_consumers_selected():
+    # `--exports` stands beside waf's own `--targets`, both the user's own, where
+    # the record holds what the consumers of this build selected.
+    context = make_selection_context(
+        selections=(export_selection.ExportSelection(imports=("headers",)),)
+    )
+    context.context.options.exports = "multi"
+
+    assert context.list_selected_exports() == ["multi", "headers"]
 
 
-def test_a_request_of_targets_alone_names_the_exports_building_them():
-    assert make_asked_context(targets="beta").resolve_asked_exports() == ["multi"]
+def test_the_targets_a_user_selected_add_to_what_the_consumers_selected():
+    # `--targets` is the user's own, where the record holds what the consumers of
+    # this build selected, and a build covers both.
+    context = make_selection_context(
+        selections=(export_selection.ExportSelection(targets=("alpha",)),)
+    )
+    context.context.options.targets = "beta"
+
+    assert context.list_selected_targets() == ["beta", "alpha"]
+
+
+def test_a_selected_export_resolves_to_itself():
+    assert make_selection_context(exports="multi").resolve_selected_exports() == [
+        "multi"
+    ]
+
+
+def test_a_selection_of_targets_alone_resolves_to_the_exports_publishing_them():
+    assert make_selection_context(targets="beta").resolve_selected_exports() == [
+        "multi"
+    ]
 
 
 def targets_to_process_by_task(context):
@@ -2170,7 +2332,7 @@ def targets_to_process_by_task(context):
 def test_an_export_carries_all_of_its_targets_to_the_pass():
     # An export asks for all of its targets, so naming a target of another one
     # beside it does not narrow this one.
-    context = make_asked_context(exports="multi", targets="headers")
+    context = make_selection_context(exports="multi", targets="headers")
 
     assert targets_to_process_by_task(context) == {
         "multi": ["alpha", "beta"],
@@ -2179,13 +2341,13 @@ def test_an_export_carries_all_of_its_targets_to_the_pass():
 
 
 def test_a_named_target_carries_itself_alone():
-    context = make_asked_context(targets="alpha")
+    context = make_selection_context(targets="alpha")
 
     assert targets_to_process_by_task(context) == {"multi": ["alpha"]}
 
 
 def test_a_request_naming_nothing_carries_every_target():
-    context = make_asked_context()
+    context = make_selection_context()
 
     assert targets_to_process_by_task(context) == {
         "multi": ["alpha", "beta"],
@@ -2194,21 +2356,21 @@ def test_a_request_naming_nothing_carries_every_target():
 
 
 def test_a_script_is_told_which_targets_to_build():
-    context = make_asked_context(targets="alpha")
+    context = make_selection_context(targets="alpha")
     context.script_building_config = SimpleNamespace(targets=["alpha", "beta"])
 
     assert context.get_targets_to_build() == ["alpha"]
 
 
 def test_a_script_told_no_target_builds_them_all():
-    context = make_asked_context(exports="multi")
+    context = make_selection_context(exports="multi")
     context.script_building_config = SimpleNamespace(targets=["alpha", "beta"])
 
     assert context.get_targets_to_build() == ["alpha", "beta"]
 
 
 def test_asking_which_targets_to_build_outside_a_script_is_refused():
-    context = make_asked_context()
+    context = make_selection_context()
     context.script_building_config = None
 
     with pytest.raises(RuntimeError) as refusal:
@@ -2241,7 +2403,7 @@ def test_an_export_with_no_library_may_name_its_implicit_target():
     context.refuse_an_export_target_no_library_builds()
 
 
-def test_an_export_with_no_library_names_no_other_target():
+def test_an_export_declaring_a_target_its_library_never_builds_is_refused():
     # The implicit library builds that one target and no other.
     context = make_view_context(exports=[("hdr", ["other"])])
 
@@ -2414,9 +2576,9 @@ def test_an_export_carries_its_library_targets_on_every_pass():
 def test_an_import_and_a_target_both_publish_their_exports():
     # Publishing only the named export loses the headers of the one a target
     # named, and the consumer fails to compile against it.
-    context = make_asked_context(exports="multi", targets="headers")
+    context = make_selection_context(exports="multi", targets="headers")
 
-    assert context.resolve_asked_exports() == ["multi", "headers"]
+    assert context.resolve_selected_exports() == ["multi", "headers"]
 
 
 def make_dependency_context(*dependencies):
@@ -2457,7 +2619,7 @@ def test_a_dependency_reads_the_lock_its_consumer_wrote_under_its_build_director
     context = make_lock_path_context(is_root=False)
 
     assert context.get_lock_path() == absolute_path(
-        "proj", "build", "golem", "asked", "golemfile.lock"
+        "proj", "build", "golem", "resolution", "golemfile.lock"
     )
 
 
@@ -2466,7 +2628,7 @@ def test_the_pending_lock_stays_under_the_build_directory():
     context = make_lock_path_context(is_root=True)
 
     assert context.get_pending_lock_path() == absolute_path(
-        "proj", "build", "golem", "asked", "golemfile.lock.pending"
+        "proj", "build", "golem", "resolution", "golemfile.lock.pending"
     )
 
 
@@ -2481,7 +2643,7 @@ def test_two_declarations_coming_to_one_invocation_are_one_key():
     )
 
 
-def test_two_declarations_asking_for_different_exports_are_two_keys():
+def test_two_declarations_selecting_different_exports_are_two_keys():
     first = declare_dependency(repository="https://host/json.git", imports="core")
     second = declare_dependency(repository="https://host/json.git", imports="headers")
 
@@ -2545,6 +2707,7 @@ def make_resolve_context(tmp_path, resolved_compiler=None, resolved_arch=None):
                 arch="riscv64",
                 resolved_arch=resolved_arch,
                 targets="",
+                exports="",
                 output_file="",
                 only_update_dependencies_regex="",
             )
@@ -2691,16 +2854,16 @@ def make_settling_context():
     return Context.__new__(Context)
 
 
-def make_answer(reference="v3.12.0", revision=SETTLED_REVISION):
+def make_adopted_resolution(reference="v3.12.0", revision=SETTLED_REVISION):
     """What an earlier resolve in the tree landed on, as a lock entry holds it."""
     return BuildResolution(
         version=ResolvedVersion(reference=reference, revision=revision)
     )
 
 
-def test_a_request_already_answered_is_not_resolved_again(monkeypatch):
-    # An ancestor or an earlier sibling asked the same source at the same
-    # version: the answer is adopted, and Git is not asked again.
+def test_a_request_handed_a_resolution_is_not_resolved_again(monkeypatch):
+    # An ancestor or an earlier sibling asked the same source at the same version,
+    # therefore its resolution is adopted and Git is not asked again.
     dependency = declare_dependency(
         name="json", repository="https://host/json.git", version="^3.0.0"
     )
@@ -2708,7 +2871,7 @@ def test_a_request_already_answered_is_not_resolved_again(monkeypatch):
     monkeypatch.setattr(Dependency, "resolve", lambda self: queried.append(self.name))
 
     make_settling_context().settle_dependency(
-        dependency, make_answer(), allow_resolve=True
+        dependency, make_adopted_resolution(), allow_resolve=True
     )
 
     assert queried == []
@@ -2716,7 +2879,7 @@ def test_a_request_already_answered_is_not_resolved_again(monkeypatch):
     assert dependency.resolved.version.revision == SETTLED_REVISION
 
 
-def test_a_request_nobody_answered_is_resolved(monkeypatch):
+def test_a_request_handed_no_resolution_is_resolved(monkeypatch):
     dependency = declare_dependency(
         name="json", repository="https://host/json.git", version="^3.0.0"
     )
@@ -2728,7 +2891,7 @@ def test_a_request_nobody_answered_is_resolved(monkeypatch):
     assert queried == ["json"]
 
 
-def test_a_request_the_lock_does_not_answer_stays_unresolved(monkeypatch):
+def test_a_request_the_lock_does_not_hold_stays_unresolved(monkeypatch):
     # What a build does with a declaration its lock never saw: nothing, so
     # `get_dep_build_location` is the one refusing it.
     dependency = declare_dependency(
@@ -2760,11 +2923,11 @@ def make_overrides_record_context(tmp_path, lock=None):
     return context
 
 
-def test_the_overrides_record_sits_with_the_ask_record(tmp_path):
+def test_the_overrides_record_sits_in_the_resolution_beside_the_lock(tmp_path):
     context = make_overrides_record_context(tmp_path)
 
     assert context.get_overrides_record_path() == os.path.join(
-        str(tmp_path), "golem", "asked", "overrides.json"
+        str(tmp_path), "golem", "resolution", "overrides.json"
     )
 
 
@@ -2871,7 +3034,9 @@ def test_a_build_directory_and_the_build_profile_over_it_each_get_a_manifest(tmp
     context = make_context_over_a_build(tmp_path, entry)
     build_location = str(tmp_path / "build_profile" / entry.built)
 
-    context.write_asked_record(dep=make_dep_of_a_build(), build_location=build_location)
+    context.write_resolution_record(
+        dep=make_dep_of_a_build(), build_location=build_location
+    )
 
     profile_manifest = build_manifest.BuildProfileManifest.read_from_root(
         str(tmp_path / "build_profile")
@@ -2896,7 +3061,9 @@ def test_a_level_is_never_stamped_older_than_what_sits_under_it(tmp_path):
     cached_resource = make_cached_resource_of_a_build(tmp_path)
     build_location = str(tmp_path / "build_profile" / entry.built)
 
-    context.write_asked_record(dep=make_dep_of_a_build(), build_location=build_location)
+    context.write_resolution_record(
+        dep=make_dep_of_a_build(), build_location=build_location
+    )
 
     build_profile = build_manifest.BuildProfileManifest.read_from_root(
         str(tmp_path / "build_profile")
@@ -2949,7 +3116,7 @@ def test_using_a_dependency_is_recorded_at_every_level_naming_it(tmp_path):
     entry = make_lock_entry()
     context = make_context_over_a_build(tmp_path, entry)
     cached_resource = make_cached_resource_of_a_build(tmp_path)
-    context.write_asked_record(
+    context.write_resolution_record(
         dep=make_dep_of_a_build(),
         build_location=str(tmp_path / "build_profile" / entry.built),
     )
@@ -2984,7 +3151,7 @@ def test_nothing_is_recorded_in_a_read_only_cache(tmp_path):
     entry = make_lock_entry()
     context = make_context_over_a_build(tmp_path, entry)
     cached_resource = make_cached_resource_of_a_build(tmp_path, is_read_only=True)
-    context.write_asked_record(
+    context.write_resolution_record(
         dep=make_dep_of_a_build(),
         build_location=str(tmp_path / "build_profile" / entry.built),
     )
@@ -3006,6 +3173,45 @@ def test_nothing_is_recorded_in_a_read_only_cache(tmp_path):
         ).last_used_at
         == long_ago
     )
+
+
+def test_a_build_refuses_a_dirty_copied_source(tmp_path):
+    # Restoring it means copying the origin again, which only a resolve does.
+    origin = tmp_path / "mylib"
+    origin.mkdir()
+    (origin / "marker.txt").write_text("copied\n", encoding="utf-8")
+    copy = tmp_path / "cache" / "mylib" / "source"
+    DirectoryFetcher(
+        str(copy), Source.for_directory(origin.resolve().as_uri()), FetchPolicy()
+    ).populate()
+    (copy / "left-by-a-build.txt").write_text("stale\n", encoding="utf-8")
+
+    context = make_runtime_context()
+    dep = SimpleNamespace(
+        get_display_name=lambda: "mylib",
+        resolved=DependencyResolution(kind="directory"),
+    )
+
+    with pytest.raises(RuntimeError, match="golem resolve"):
+        context.refuse_a_dirty_source(dep, SimpleNamespace(source_path=str(copy)))
+
+
+def test_a_build_takes_a_clean_copied_source(tmp_path):
+    origin = tmp_path / "mylib"
+    origin.mkdir()
+    (origin / "marker.txt").write_text("copied\n", encoding="utf-8")
+    copy = tmp_path / "cache" / "mylib" / "source"
+    DirectoryFetcher(
+        str(copy), Source.for_directory(origin.resolve().as_uri()), FetchPolicy()
+    ).populate()
+
+    context = make_runtime_context()
+    dep = SimpleNamespace(
+        get_display_name=lambda: "mylib",
+        resolved=DependencyResolution(kind="directory"),
+    )
+
+    context.refuse_a_dirty_source(dep, SimpleNamespace(source_path=str(copy)))
 
 
 def test_a_build_the_lock_does_not_name_records_nothing(tmp_path):

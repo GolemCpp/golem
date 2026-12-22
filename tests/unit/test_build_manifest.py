@@ -57,7 +57,7 @@ def test_a_build_manifest_records_the_entry_and_the_path_of_the_lock(tmp_path):
     assert (read.id, read.built) == ("7f03b2d1", "c02d5f88")
     assert read.request == {"location": "git+https://example.com/d.git#^3.0.0"}
     assert read.resolved == {"identity": "@d@example@example.com"}
-    assert read.lock == "golem/asked/golemfile.lock"
+    assert read.lock == os.path.join("golem", "resolution", "golemfile.lock")
 
 
 def test_a_build_profile_manifest_is_not_read_as_a_build_manifest(tmp_path):

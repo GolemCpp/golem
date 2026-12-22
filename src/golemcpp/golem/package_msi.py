@@ -239,7 +239,7 @@ def package_msi(self, package_build_context):
         path_id = "_" + hashlib.md5(path.encode("utf-8")).hexdigest()
         is_binary = os.path.splitext(file_path)[1] in [".dll", ".exe"]
         # WiX's Win64 asks about pointer width, not about a specific ISA, so
-        # arm64 answers yes here just as x64 does.
+        # arm64 is accepted here just as x64 is.
         is_64bit = self.arch_capability().msvc_machine in ("X64", "ARM64")
         component = '<Component Id="{}" Guid="*" Win64="{}">\n'.format(
             path_id, "yes" if is_64bit else "no"

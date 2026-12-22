@@ -4,7 +4,7 @@ from enum import Enum
 # configuration store entry (e.g. PATH1|PATH2=url-regex).
 LIST_SEPARATOR = "|"
 
-# Spellings a boolean setting answers to; anything else is a typo, not an answer.
+# Spellings a boolean setting is written with; anything else is a typo.
 FALSE_VALUES = ("off", "false", "0", "no")
 TRUE_VALUES = ("on", "true", "1", "yes")
 
@@ -20,7 +20,7 @@ def has_value(value):
     """
     Whether a source actually provides a setting. An unset option or variable is
     falsy (empty string, empty list, zero) and falls through to the next source,
-    while a boolean False is an explicit answer that stops the search.
+    while a boolean False is an explicit value that stops the search.
     """
     if isinstance(value, bool):
         return True
@@ -51,7 +51,7 @@ class SettingProcessingContext:
 
 class SettingDescriptor:
     """
-    Definition of one setting: the name it answers to in each source (config
+    Definition of one setting: the name it carries in each source (config
     key, environment variable, CLI option dest), its type and its default.
     Renaming one means moving the old spelling into the matching `legacy_*`
     tuple, which keeps resolving after the current one.

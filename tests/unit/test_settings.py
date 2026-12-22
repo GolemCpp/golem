@@ -225,7 +225,7 @@ def test_unknown_name_returns_none(monkeypatch, tmp_path):
     assert settings.get_settings(project_dir=str(tmp_path)).get("GOLEM_UNKNOWN") is None
 
 
-def test_one_manager_answers_every_setting(monkeypatch, tmp_path):
+def test_one_manager_resolves_every_setting(monkeypatch, tmp_path):
     _isolate_home(monkeypatch, tmp_path)
     project_dir = str(tmp_path / "project")
     monkeypatch.delenv("GOLEM_CACHE_DIRECTORY", raising=False)

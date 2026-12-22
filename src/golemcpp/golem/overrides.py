@@ -24,7 +24,11 @@ OVERRIDES_FILENAME = "overrides.json"
 
 # The members an override writes onto the dependency it matches. The others it
 # carries say which dependency is meant, not what to change about it.
-OVERRIDDEN_MEMBERS = ("version", "resolved", "shallow") + condition.ASKED_FIELDS
+OVERRIDDEN_MEMBERS = (
+    "version",
+    "resolved",
+    "shallow",
+) + condition.REQUESTED_BUILD_PROFILE_FIELDS
 
 
 def read_overrides(path, project_dir):

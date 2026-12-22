@@ -170,7 +170,7 @@ def _index_settings(name_getter):
     return index
 
 
-# Lookups turning any name a setting answers to -- including the legacy ones --
+# Lookups turning any name a setting is written with -- including the legacy ones --
 # back into its definition.
 SETTINGS_BY_KEY = _index_settings(lambda setting: setting.keys)
 SETTINGS_BY_ENV = _index_settings(lambda setting: setting.env_names)
@@ -287,7 +287,7 @@ class Settings:
             return self._process(setting, setting.get_default())
 
         # Naming the source is the whole point of the error: the same setting
-        # answers to an option, a variable and two stores, and the user has no
+        # is carried by an option, a variable and two stores, and the user has no
         # other way to tell which one carries the value being refused.
         try:
             return self._process(setting, setting.parse(raw))
@@ -369,7 +369,7 @@ class Settings:
 
     def _find_raw_value(self, setting):
         """
-        The value of the first source that answers, paired with the way to name
+        The value of the first source that holds one, paired with the way to name
         that source in an error. (None, None) when no source provides one.
         """
         # CLI option, either the live waf options or a native command Namespace.

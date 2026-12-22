@@ -131,13 +131,13 @@ def test_the_defaults_are_every_export_where_none_are_declared():
     assert manifest.resolve_defaults() == ["alpha", "extra"]
 
 
-def test_a_target_names_the_export_filing_it():
+def test_a_manifest_finds_the_export_owning_a_target():
     manifest = ExportManifest(exports={"boost": ["boost_system", "boost_regex"]})
 
     assert manifest.find_owning_export("boost_regex") == "boost"
 
 
-def test_a_target_no_export_files_names_none():
+def test_a_manifest_finds_no_export_owning_an_unknown_target():
     manifest = ExportManifest(exports={"boost": ["boost_system"]})
 
     assert manifest.find_owning_export("nosuch") is None

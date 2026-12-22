@@ -22,7 +22,7 @@ def test_reading_a_location_is_already_something_worked_out():
     assert not settled.version
 
 
-def test_settling_where_a_source_is_composes_what_names_it():
+def test_settling_where_a_source_is_composes_its_identity():
     # The identity follows from the locator, therefore settling one without the
     # other would leave a resolution disagreeing with itself.
     settled = DependencyResolution().settle_locator(
@@ -181,7 +181,7 @@ def test_a_resolution_with_no_version_records_none():
     assert DependencyResolution.from_dict(recorded.to_dict()) == recorded
 
 
-def make_answer(reference="v3.12.0", revision=STUB_REVISION, recipe=()):
+def make_adopted_resolution(reference="v3.12.0", revision=STUB_REVISION, recipe=()):
     """What an earlier resolve in the tree landed on, as a lock entry holds it."""
     return BuildResolution(
         version=ResolvedVersion(reference=reference, revision=revision),
@@ -189,13 +189,14 @@ def make_answer(reference="v3.12.0", revision=STUB_REVISION, recipe=()):
     )
 
 
-def test_an_adopted_answer_keeps_what_reading_the_declaration_settled():
-    # The locator and the identity came from the golemfile; the answer brings
-    # the version and the recipe that served it, and nothing else moves.
+def test_an_adopted_resolution_keeps_what_reading_the_declaration_settled():
+    # The locator and the identity came from the golemfile, where the adopted
+    # resolution brings the version and the recipe that served it, and nothing
+    # else moves.
     settled = DependencyResolution().settle_locator("https://host/json.git", "git")
     chain = (RecipeLink(name="@json", cookbook="@recipes@golemcpp@github.com#3c9a"),)
 
-    adopted = settled.adopt(make_answer(recipe=chain))
+    adopted = settled.adopt(make_adopted_resolution(recipe=chain))
 
     assert adopted.locator == "https://host/json.git"
     assert str(adopted.identity) == "@json@@host"
@@ -203,10 +204,10 @@ def test_an_adopted_answer_keeps_what_reading_the_declaration_settled():
     assert adopted.recipe == chain
 
 
-def test_an_answer_without_a_recipe_leaves_the_recorded_one():
+def test_an_adopted_resolution_without_a_recipe_leaves_the_recorded_one():
     # A lock entry recording no recipe says nothing about which one served the
     # dependency, so a chain already worked out stays.
     chain = (RecipeLink(name="@json", cookbook="@recipes@golemcpp@github.com#3c9a"),)
     recorded = DependencyResolution(recipe=chain)
 
-    assert recorded.adopt(make_answer()).recipe == chain
+    assert recorded.adopt(make_adopted_resolution()).recipe == chain

@@ -25,7 +25,7 @@ def test_an_identity_leads_with_the_separator():
     assert generate_id("https://github.com/nlohmann/json.git").startswith("@")
 
 
-def test_the_fields_are_named_in_order_of_what_they_answer():
+def test_the_fields_are_ordered_from_the_name_to_the_rooting():
     identity = SourceId.from_locator("https://github.com/nlohmann/json.git")
 
     assert (identity.name, identity.owner, identity.host, identity.rooting) == (
@@ -256,7 +256,7 @@ def test_a_windows_drive_is_a_root_beside_the_others():
     assert generate_id("file:///C:/proj/mylib") == generate_id("C:/proj/mylib")
 
 
-def test_a_helper_address_golem_cannot_read_names_no_hierarchy():
+def test_a_helper_address_golem_cannot_read_is_digested_whole():
     # `sh -c foo` is a command and `lp:project` is a bzr alias. Read as
     # locations they became a path under the current directory and a host named
     # `lp` -- a hierarchy invented out of a string that has none. The rooting

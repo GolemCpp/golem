@@ -3,27 +3,29 @@ from golemcpp.golem.condition import Condition
 
 
 class StubContext:
-    """A context answering the field getters, and nothing else."""
+    """A context holding one value per field getter, and nothing else."""
 
-    def __init__(self, **asked):
-        self.asked = asked
-        self.dependencies_asked = []
+    def __init__(self, **values):
+        self.values = values
+        # One pair per getter called, naming the field and the dependency it was
+        # valued for.
+        self.valued_fields = []
 
-    def _asked(self, name, dependency):
-        self.dependencies_asked.append((name, dependency))
-        return self.asked.get(name, "")
+    def _value(self, name, dependency):
+        self.valued_fields.append((name, dependency))
+        return self.values.get(name, "")
 
     def link(self, dependency=None):
-        return self._asked("link", dependency)
+        return self._value("link", dependency)
 
     def runtime_link(self, dependency=None):
-        return self._asked("runtime_link", dependency)
+        return self._value("runtime_link", dependency)
 
     def runtime_variant(self, dependency=None):
-        return self._asked("runtime_variant", dependency)
+        return self._value("runtime_variant", dependency)
 
     def variant(self, dependency=None):
-        return self._asked("variant", dependency)
+        return self._value("variant", dependency)
 
     def osname(self):
         return "linux"
@@ -41,11 +43,11 @@ class StubContext:
         return None
 
 
-def test_the_asked_values_are_the_asked_fields():
-    # A field added to one and not the other is what this catches: a lock's
+def test_the_requested_build_profile_values_are_every_field_a_request_names():
+    # A field added to one and not the other is what this catches. A lock's
     # `resolved_for` indexes these values by the names the conditions tested.
-    assert set(condition.make_asked_values(StubContext())) == set(
-        condition.ASKED_FIELDS
+    assert set(condition.make_requested_build_profile_values(StubContext())) == set(
+        condition.REQUESTED_BUILD_PROFILE_FIELDS
     )
 
 
@@ -59,17 +61,17 @@ def test_a_serialized_condition_holds_the_context_fields_and_its_type():
     assert Condition.serialized_members() == list(condition.CONTEXT_FIELDS) + ["type"]
 
 
-def test_the_asked_fields_are_asked_of_a_dependency():
-    # The four are what a consumer settles one dependency at a time, so each
-    # getter is asked about it.
+def test_every_field_is_valued_for_the_dependency_it_is_given():
+    # A consumer settles the four one dependency at a time, therefore every getter
+    # receives the dependency being valued.
     context = StubContext(link="static")
     dependency = object()
 
-    values = condition.make_asked_values(context, dependency)
+    values = condition.make_requested_build_profile_values(context, dependency)
 
     assert values["link"] == "static"
-    assert context.dependencies_asked == [
-        (name, dependency) for name in condition.ASKED_FIELDS
+    assert context.valued_fields == [
+        (name, dependency) for name in condition.REQUESTED_BUILD_PROFILE_FIELDS
     ]
 
 

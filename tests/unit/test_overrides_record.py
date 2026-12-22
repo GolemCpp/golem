@@ -77,7 +77,7 @@ def test_a_record_reads_for_the_entries_a_lock_beside_it_holds():
 
 
 def test_a_record_round_trips_through_disk(tmp_path):
-    path = str(tmp_path / "golem" / "asked" / "overrides.json")
+    path = str(tmp_path / "golem" / "resolution" / "overrides.json")
     record = OverridesRecord()
     record.add(make_effect("aaaa1111", link=(["static"], ["shared"])))
 

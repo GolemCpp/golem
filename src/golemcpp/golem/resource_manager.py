@@ -163,6 +163,13 @@ class ResourceManager:
         """
         return self.cache_manager.guard_refresh(cached_resource, refresh)
 
+    def read_fetched(self, cached_resource):
+        """
+        Read the fetch manifest of a resource (see
+        CacheManager.read_manifest_fetched).
+        """
+        return self.cache_manager.read_manifest_fetched(cached_resource)
+
     def lock_resource(self, cached_resource):
         """
         Lock a resource root for a sub-invocation reading it (see
@@ -206,7 +213,7 @@ class ResourceManager:
         Make the Source of an item, from what it asked for and what that
         resolved to.
 
-        Every kind answers `requested_source()` and `resolved_version()`,
+        Every kind defines `requested_source()` and `resolved_version()`,
         therefore none overrides this.
         """
         return item.requested_source().resolved_at(item.resolved_version())

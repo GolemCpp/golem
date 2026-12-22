@@ -22,9 +22,15 @@ class Fetched:
     # How much of the source was obtained. What a root already holds decides what
     # it takes to give it something else: see GitFetcher.migrate.
     mode: FetchMode = None
+    # Digest of the source's content, when there is no revision.
+    content: str = ""
 
     def to_dict(self) -> dict:
-        return {"head": self.head, "mode": self.mode.value if self.mode else ""}
+        return {
+            "head": self.head,
+            "mode": self.mode.value if self.mode else "",
+            "content": self.content,
+        }
 
     @classmethod
     def from_dict(cls, data) -> "Fetched":
@@ -43,7 +49,9 @@ class Fetched:
         except ValueError:
             mode = None
 
-        return cls(head=data.get("head", ""), mode=mode)
+        return cls(
+            head=data.get("head", ""), mode=mode, content=data.get("content", "")
+        )
 
     @classmethod
     def from_manifest(cls, manifest) -> "Fetched":

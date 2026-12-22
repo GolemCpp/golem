@@ -18,6 +18,14 @@ from golemcpp.golem.locator import Locator
 from golemcpp.golem import safe_part
 from golemcpp.golem.resource_manager import make_revision_part
 from golemcpp.golem.version_resolver import VersionResolver
+from golemcpp.golem.export_selection_record import ExportSelection
+from golemcpp.golem.export_selection_record import ExportSelectionRecord
+from golemcpp.golem.dependency_arrow import DependencyArrow
+from golemcpp.golem.build_resolution import BuildResolution
+from golemcpp.golem.lockfile import LockEntry
+from golemcpp.golem.requested_build import RequestedBuild
+from golemcpp.golem.resolved_version import ResolvedVersion
+from golemcpp.golem.source_id import SourceId
 
 # A full object name, so make_revision_part abbreviates it the way it
 # abbreviates a real one.
@@ -28,7 +36,6 @@ def test_dependency_accepts_repository_keyword():
     dep = Dependency(name="json", repository="https://example.com/json.git")
     assert dep.repository == "https://example.com/json.git"
     assert dep.directory == ""
-    assert dep.is_non_git_directory() is False
 
 
 def test_dependency_accepts_directory_keyword(tmp_path):
@@ -41,7 +48,7 @@ def test_dependency_accepts_directory_keyword(tmp_path):
     # declaration says where, the reading says what.
     dep.update_source(str(tmp_path))
 
-    assert dep.is_non_git_directory() is True
+    assert dep.resolved.kind == "directory"
     # Kept as the golemfile wrote it; what it means sits in `resolved`.
     assert dep.directory == "./mylib"
     assert dep.resolved.locator == (tmp_path / "mylib").resolve().as_uri()
@@ -271,7 +278,7 @@ def test_a_dependency_records_a_whole_resolution_untouched():
     )
 
 
-def test_a_recorded_revision_that_names_no_commit_is_refused():
+def test_a_recorded_revision_that_is_not_a_commit_is_refused():
     # Everything downstream takes a revision for a commit: the cache root is
     # named after it, and the fetch resets onto it without interpreting it. A
     # branch written here would reach git as a revision it reads its own way.
@@ -411,7 +418,7 @@ def test_the_version_asked_of_an_identity_is_asked_of_the_recipes_locator():
     assert str(requested.locator) == BOOST_LOCATOR
 
 
-def test_a_recipe_answering_a_shorter_name_states_nothing_that_contradicts():
+def test_a_recipe_resolved_from_a_shorter_name_contradicts_nothing():
     dependency = settled_from_identity("@boost@boostorg", make_recipe(BOOST_LOCATOR))
 
     assert dependency.resolved.locator == BOOST_LOCATOR
@@ -485,7 +492,7 @@ def test_a_refusal_names_every_locator_the_recipe_was_asked_about():
     assert "@boost@boostorg@gitlab.com" in str(refusal.value)
 
 
-def test_a_dependency_naming_no_import_names_none():
+def test_naming_a_dependency_does_not_make_that_name_an_import():
     # `name` labels the declaration and stops at the project file, so it never
     # stands in for an export: the parent asks the dependency for its defaults.
     assert Dependency(name="boost").imports == []
@@ -550,7 +557,7 @@ def test_an_unnamed_dependency_is_named_to_a_human_by_its_identity():
     assert declared(name="bst", location="@boost").get_display_name() == "bst"
 
 
-def test_an_unnamed_dependency_answers_to_a_rung_of_its_identity():
+def test_an_unnamed_dependency_is_referred_to_by_a_rung_of_its_identity():
     dependency = declared(location="@boost@boostorg@github.com")
 
     assert dependency.is_referred_to_by(refer("@boost"))
@@ -563,23 +570,23 @@ def test_a_reference_qualified_further_than_the_declaration_reaches_nothing():
     assert not declared(location="@boost").is_referred_to_by(refer("@boost@boostorg"))
 
 
-def test_a_dependency_declared_by_its_url_answers_to_its_identity():
+def test_a_dependency_declared_by_its_url_is_referred_to_by_its_identity():
     dependency = declared(repository="https://github.com/nlohmann/json.git")
 
     assert dependency.is_referred_to_by(refer("@json"))
     assert dependency.is_referred_to_by(refer("@json@nlohmann@github.com"))
 
 
-def test_a_named_dependency_answers_to_no_source():
+def test_a_named_dependency_is_referred_to_by_no_source():
     # Naming a declaration is choosing how it is referred to, and the name is
-    # matched before this, so one reaching here answers to nothing.
+    # matched before this, so nothing reaching here refers to it.
     dependency = declared(name="bst", location="@boost")
 
     assert not dependency.is_referred_to_by(refer("@boost"))
     assert not dependency.is_referred_to_by(refer("bst"))
 
 
-def test_an_implied_dependency_answers_to_the_whole_reference():
+def test_an_implied_dependency_is_referred_to_by_the_whole_reference():
     # It is exactly its reference, so a version is part of what reaches it.
     implied = declared(location="@boost#^1.87.0")
     implied.implicit = True
@@ -601,3 +608,103 @@ def test_what_a_dependency_landed_on_is_reported_in_one_line():
     dependency.report_resolution(reported.append)
 
     assert reported == ["json: ^3.0.0 -> v3.12.0 ({})".format(STUB_REVISION)]
+
+
+def test_a_declaration_is_one_selection_of_its_imports_and_its_targets():
+    dependency = declared(name="blob", imports=["alpha"], targets=["one"])
+
+    assert dependency.list_selections() == ExportSelectionRecord(
+        selections=(ExportSelection(imports=("alpha",), targets=("one",)),)
+    )
+    assert not dependency.has_an_empty_selection()
+
+
+def test_a_declaration_naming_neither_is_one_empty_selection():
+    assert declared(name="blob").list_selections() == ExportSelectionRecord(
+        selections=(ExportSelection(),)
+    )
+    assert declared(name="blob").has_an_empty_selection()
+
+
+def test_a_dependency_is_read_back_from_an_entry_and_its_arrows():
+    # A golemfile below the root is not read for this. The entry records how
+    # the build was asked for and the arrows what is consumed from it.
+    entry = LockEntry(
+        request=RequestedBuild(
+            location="git+https://github.com/example/clock.git#^1.0.0",
+            link="static",
+            runtime_link="shared",
+            runtime_variant="debug",
+            variant="debug",
+        ),
+        resolved=BuildResolution(
+            locator="https://github.com/example/clock.git",
+            kind="git",
+            identity=SourceId.parse("@clock@example@github.com"),
+            version=ResolvedVersion(reference="v1.2.0", revision="ab" * 20),
+            content="feedface",
+        ),
+        built="deadbeef",
+    )
+
+    dep = Dependency.from_lock_entry(
+        entry,
+        [
+            DependencyArrow(
+                id=entry.id,
+                selection=ExportSelection(imports=("core",), targets=("tools",)),
+            )
+        ],
+    )
+
+    assert dep.link == ["static"]
+    assert dep.runtime_link == ["shared"]
+    assert dep.runtime_variant == ["debug"]
+    assert dep.variant == ["debug"]
+    assert dep.imports == ["core"]
+    assert dep.targets == ["tools"]
+    assert dep.resolved == entry.resolved.to_dependency_resolution()
+    # What it asks for has to digest to the entry it was read from, so the
+    # version comes back out of the location the request records.
+    assert dep.requested_location() == entry.request.location
+    # The identity names it in a message, since a declared name is local to the
+    # golemfile that wrote it.
+    assert dep.get_display_name() == "clock"
+
+
+def test_every_arrow_pointing_at_one_entry_comes_back_as_one_dependency():
+    # One entry is one build, therefore the selections ride along for the child to
+    # add together, and `imports` with `targets` hold what that build produces.
+    entry = LockEntry(
+        request=RequestedBuild(location="git+https://host/clock.git#^1.0.0"),
+        resolved=BuildResolution(
+            locator="https://host/clock.git",
+            kind="git",
+            identity=SourceId.parse("@clock@example@github.com"),
+            version=ResolvedVersion(reference="v1.2.0", revision="ab" * 20),
+        ),
+        built="deadbeef",
+    )
+
+    dep = Dependency.from_lock_entry(
+        entry,
+        [
+            DependencyArrow(id=entry.id),
+            DependencyArrow(id=entry.id, selection=ExportSelection(imports=("core",))),
+            DependencyArrow(
+                id=entry.id,
+                selection=ExportSelection(targets=("tools",), imports=("core",)),
+            ),
+        ],
+    )
+
+    assert dep.imports == ["core"]
+    assert dep.targets == ["tools"]
+    assert dep.list_selections().selections == (
+        ExportSelection(),
+        ExportSelection(imports=("core",)),
+        ExportSelection(imports=("core",), targets=("tools",)),
+    )
+    # One of them selected nothing, which is what the dependency's own defaults
+    # answer, and only the dependency knows those.
+    assert dep.has_an_empty_selection()

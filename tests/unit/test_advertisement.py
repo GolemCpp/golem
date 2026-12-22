@@ -25,7 +25,7 @@ def test_a_line_naming_no_ref_is_left_out():
 # -- looking a version up ---------------------------------------------------
 
 
-def test_each_step_of_the_lookup_order_answers():
+def test_every_step_of_the_lookup_order_finds_its_revision():
     # The order `gitrevisions` gives, minus the remote-tracking steps a remote
     # advertises nothing for.
     parsed = Advertisement.parse(MAIN + "cafebabe\trefs/tags/v1.2.0\n")
@@ -38,8 +38,8 @@ def test_each_step_of_the_lookup_order_answers():
     assert parsed.revision_of("main") == "abc123"
 
 
-def test_an_ambiguous_name_answers_the_tag_the_way_git_does():
-    # `git rev-parse v1.2.0` answers the tag, warning that the name is ambiguous:
+def test_an_ambiguous_name_resolves_to_the_tag_the_way_git_does():
+    # `git rev-parse v1.2.0` gives the tag, warning that the name is ambiguous.
     # `gitrevisions` looks in refs/tags/ before refs/heads/.
     parsed = Advertisement.parse(
         MAIN + "b2a4c400\trefs/heads/v1.2.0\n" + "ta61e5000\trefs/tags/v1.2.0\n"
@@ -57,7 +57,7 @@ def test_a_suffix_of_a_ref_name_does_not_match_it():
     assert parsed.revision_of("v1.2.0") == "cafebabe"
 
 
-def test_a_name_nothing_advertises_answers_empty():
+def test_a_name_nothing_advertises_has_no_revision():
     assert Advertisement.parse(MAIN).revision_of("v9.9.9") == ""
 
 

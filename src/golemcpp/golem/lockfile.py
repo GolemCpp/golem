@@ -11,9 +11,10 @@ A lock contains:
 
 - `resolved_for`: the values every `when(...)` in the tree was evaluated against, and
   only the fields some condition tested.
-- `dependencies`: the root's dependencies as entry ids calculated on what's asked.
+- `dependencies`: the root's dependencies as arrows, each naming an entry and what
+  the root asked of it (`DependencyArrow`).
 - `entries`: all the dependencies represented as what's asked (`RequestedBuild`),
-  what's resolved (`BuildResolution`), and what other dependencies they depend on.
+  what's resolved (`BuildResolution`), and the dependencies they depend on.
 
 Three important design decisions:
 
@@ -58,6 +59,7 @@ from dataclasses import replace
 
 from golemcpp.golem import condition
 from golemcpp.golem import lock_built_digest
+from golemcpp.golem.dependency_arrow import DependencyArrow
 from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem.requested_build import RequestedBuild
 
@@ -72,7 +74,8 @@ LOCK_VERSION = 1
 class LockEntry:
     request: RequestedBuild
     resolved: BuildResolution = field(default_factory=BuildResolution)
-    # The ids of the entries this one asks for, in the order it declared them.
+    # The entries this one asks for, in the order it declared them, each with
+    # what it asked of them (see DependencyArrow).
     dependencies: tuple = ()
     # The digest of the record the parent writes under the build directory.
     built: str = ""
@@ -90,7 +93,7 @@ class LockEntry:
         change some.
         """
         own_context = dict(context)
-        for name in condition.ASKED_FIELDS:
+        for name in condition.REQUESTED_BUILD_PROFILE_FIELDS:
             if getattr(self.request, name):
                 own_context[name] = getattr(self.request, name)
         return own_context
@@ -103,7 +106,7 @@ class LockEntry:
         resolved = self.resolved.to_dict()
         if resolved:
             recorded["resolved"] = resolved
-        recorded["dependencies"] = list(self.dependencies)
+        recorded["dependencies"] = [arrow.to_dict() for arrow in self.dependencies]
         return recorded
 
     @classmethod
@@ -111,7 +114,10 @@ class LockEntry:
         entry = cls(
             request=RequestedBuild.from_dict(data.get("request", {})),
             resolved=BuildResolution.from_dict(data.get("resolved")),
-            dependencies=tuple(data.get("dependencies", ())),
+            dependencies=tuple(
+                DependencyArrow.from_dict(arrow)
+                for arrow in data.get("dependencies", ())
+            ),
             built=data.get("built", ""),
         )
         recorded = data.get("id")
@@ -132,7 +138,7 @@ class Lock:
     # Only the fields some `when(...)` in the tree tested.
     # A field absent here matches any value.
     resolved_for: dict = field(default_factory=dict)
-    # The root's own dependencies.
+    # The root's own dependencies, each with what it asked of them.
     dependencies: tuple = ()
     entries: dict = field(default_factory=dict)
 
@@ -161,17 +167,35 @@ class Lock:
     def add(self, entry: LockEntry) -> None:
         self.entries[entry.id] = entry
 
-    def reachable(self, ids) -> list:
-        """List the ids below `ids`, each once, in walk order."""
+    def list_entry_ids_in_the_subtree(self, arrows) -> list:
+        """
+        List the entry ids the given arrows reach, each once, in walk order.
+        """
         seen = []
-        pending = list(ids)
+        pending = [arrow.id for arrow in arrows]
         while pending:
             entry_id = pending.pop(0)
             if entry_id in seen:
                 continue
             seen.append(entry_id)
-            pending.extend(self.entries[entry_id].dependencies)
+            pending.extend(arrow.id for arrow in self.entries[entry_id].dependencies)
         return seen
+
+    def list_arrows_pointing_at(self, entry_id: str) -> list:
+        """
+        List every arrow of this lock pointing at an entry, duplicates removed.
+
+        An entry records how a dependency is built, whereas an arrow records what is
+        consumed from it.
+        """
+        found_arrows = []
+        for arrows in [self.dependencies] + [
+            entry.dependencies for entry in self.entries.values()
+        ]:
+            for arrow in arrows:
+                if arrow.id == entry_id and arrow not in found_arrows:
+                    found_arrows.append(arrow)
+        return found_arrows
 
     def subtree(self, entry_id: str, context: dict) -> "Lock":
         """
@@ -191,8 +215,8 @@ class Lock:
             },
             dependencies=entry.dependencies,
             entries={
-                reached: self.entries[reached]
-                for reached in self.reachable(entry.dependencies)
+                entry_id: self.entries[entry_id]
+                for entry_id in self.list_entry_ids_in_the_subtree(entry.dependencies)
             },
         )
 
@@ -204,8 +228,8 @@ class Lock:
         dependencies reported.
         """
         names = set(conditioned_on)
-        for entry_id in self.dependencies:
-            names |= set(self.entries[entry_id].resolved.conditioned_on)
+        for arrow in self.dependencies:
+            names |= set(self.entries[arrow.id].resolved.conditioned_on)
         self.resolved_for = {name: context[name] for name in sorted(names)}
 
     def settle_built(self, entry_id: str, record) -> None:
@@ -217,7 +241,7 @@ class Lock:
             self.entries[entry_id], built=lock_built_digest.digest_record(record)
         )
 
-    def make_asked_record(self, entry_id: str, context: dict) -> dict:
+    def make_built_record(self, entry_id: str, context: dict) -> dict:
         """
         Make a record of what's asked on the dependency we are resolving.
 
@@ -238,8 +262,8 @@ class Lock:
         A record carries the `built` of what the build was linked against, therefore
         a leaf is named before whatever asks for it.
         """
-        for entry_id in reversed(self.reachable(self.dependencies)):
-            self.settle_built(entry_id, self.make_asked_record(entry_id, context))
+        for entry_id in reversed(self.list_entry_ids_in_the_subtree(self.dependencies)):
+            self.settle_built(entry_id, self.make_built_record(entry_id, context))
 
     def merge(self, other: "Lock") -> None:
         """
@@ -276,7 +300,7 @@ class Lock:
     def to_dict(self) -> dict:
         return {
             "resolved_for": self.resolved_for,
-            "dependencies": list(self.dependencies),
+            "dependencies": [arrow.to_dict() for arrow in self.dependencies],
             "entries": [entry.to_dict() for entry in self.entries.values()],
         }
 
@@ -284,7 +308,10 @@ class Lock:
     def from_dict(cls, data: dict) -> "Lock":
         lock = cls(
             resolved_for=dict(data.get("resolved_for", {})),
-            dependencies=tuple(data.get("dependencies", ())),
+            dependencies=tuple(
+                DependencyArrow.from_dict(arrow)
+                for arrow in data.get("dependencies", ())
+            ),
         )
         for recorded in data.get("entries", ()):
             lock.add(LockEntry.from_dict(recorded))

@@ -26,8 +26,11 @@ from waflib.Tools import msvc
 
 from golemcpp.golem.module import Module
 from golemcpp.golem.cache_configuration import get_cache_configuration
+from golemcpp.golem import export_selection
+from golemcpp.golem import export_selection_record
 from golemcpp.golem import build_manifest
 from golemcpp.golem import cache_configuration
+from golemcpp.golem import resolution_store
 from golemcpp.golem import resource_manifest
 from golemcpp.golem.configuration import Configuration
 from golemcpp.golem.cache_manager import get_cache_manager
@@ -53,6 +56,7 @@ from golemcpp.golem import target_resolver
 from golemcpp.golem import resolved_toolchain
 from golemcpp.golem import advertisement_store
 from golemcpp.golem import lockfile
+from golemcpp.golem.dependency_arrow import DependencyArrow
 from golemcpp.golem.lockfile import Lock
 from golemcpp.golem.lockfile import LockEntry
 from golemcpp.golem.lockfile import Lockfile
@@ -61,6 +65,8 @@ from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem import condition
 from golemcpp.golem.target_platform import TargetPlatform
 from golemcpp.golem import locator
+from golemcpp.golem import directory_fetcher
+from golemcpp.golem import source
 from golemcpp.golem.source import Source
 from golemcpp.golem.recipe_resolver import RecipeResolver
 from golemcpp.golem.source_id import SourceId
@@ -126,6 +132,14 @@ class Context:
         self.compiler_commands = []
         self.deps_to_resolve = []
 
+        # Records build invocations, meant to run once, and only if something is
+        # missing. By entry id, each holding the selections its build covered.
+        self.deps_built = {}
+
+        # What the consumers of this build selected out of it, read from the file a
+        # parent named on the command line. None until something reads it.
+        self.selections = None
+
         self.version = Version(
             working_dir=self.get_project_dir(), build_number=self.get_build_number()
         )
@@ -187,7 +201,7 @@ class Context:
             return os.path.join(directory, filname)
 
         # Tried in the order project.PROJECT_FILE_NAMES lists them, which is
-        # what everything asking whether a directory holds a project answers by.
+        # the order everything asking whether a directory holds a project reads.
         self.project_path = get_project_file_path(project_file.PROJECT_FILE_NAMES[0])
 
         if os.path.exists(self.project_path):
@@ -342,9 +356,15 @@ class Context:
 
         self.lock = Lock()
         self.overrides_record = overrides_record.OverridesRecord()
-        for dependency in self.list_declared_dependencies():
+        declared = self.list_declared_dependencies()
+        for dependency in declared:
             self.lock.add(self.make_lock_entry(dependency))
-        self.lock.dependencies = tuple(entry.id for entry in self.lock.entries.values())
+        # Two declarations of one source (dependency) asking different targets
+        # are one lock entry and two arrows. Because a build directory is meant to
+        # accumulates the asked targets. There is no build directory per target.
+        self.lock.dependencies = tuple(
+            self.make_dependency_arrow(dependency) for dependency in declared
+        )
         self.write_pending_lock()
 
     def settle_declarations(self):
@@ -362,9 +382,9 @@ class Context:
 
         self.settle_dependency_identities()
 
-    def get_asked_path(self, name=""):
-        """Get the path of the record of what this build was asked, `golem/asked/`."""
-        return self.make_golem_path(os.path.join("asked", name))
+    def make_resolution_store(self):
+        """Make the store of what this build was resolved against."""
+        return resolution_store.ResolutionStore(self.make_golem_path(""))
 
     def get_lock_path(self):
         """
@@ -375,19 +395,19 @@ class Context:
         """
         if self.is_root_project():
             return os.path.join(self.get_project_dir(), lockfile.LOCK_FILENAME)
-        return self.get_asked_path(lockfile.LOCK_FILENAME)
+        return self.make_resolution_store().lock_path
 
     def get_pending_lock_path(self):
         """
         Get the path of the lock under work, while resolving dependencies.
         """
-        return self.get_asked_path(lockfile.LOCK_FILENAME + ".pending")
+        return self.make_resolution_store().pending_lock_path
 
     def get_overrides_record_path(self):
         """
         Get the path of the overrides record.
         """
-        return self.get_asked_path(overrides_record.OVERRIDES_RECORD_FILENAME)
+        return self.make_resolution_store().overrides_record_path
 
     def get_overrides_record(self):
         """
@@ -491,10 +511,13 @@ class Context:
         This takes into account both what the declaration requires and what the project
         asks.
 
-        It writes one value per `condition.ASKED_FIELDS`, so the two evolve together.
+        It writes one value per `condition.REQUESTED_BUILD_PROFILE_FIELDS`, so the
+        two evolve together.
         """
         effective = copy.deepcopy(dependency)
-        for name, value in condition.make_asked_values(self, dependency).items():
+        for name, value in condition.make_requested_build_profile_values(
+            self, dependency
+        ).items():
             setattr(effective, name, [value])
         return effective
 
@@ -607,6 +630,16 @@ class Context:
         elif os.path.exists(self.get_lock_path()):
             os.remove(self.get_lock_path())
 
+    def make_dependency_arrow(self, dependency) -> DependencyArrow:
+        """Make the arrow from what is asked of the dependency."""
+        return DependencyArrow(
+            id=self.make_requested_build_for(dependency).id,
+            selection=export_selection.ExportSelection(
+                imports=tuple(dependency.imports),
+                targets=tuple(dependency.targets),
+            ),
+        )
+
     def make_lock_entry(self, dependency, dependencies=(), conditioned_on=()):
         return LockEntry(
             request=self.make_requested_build_for(dependency),
@@ -625,23 +658,19 @@ class Context:
         """
         Lockfile(locks=[self.lock]).write(self.get_pending_lock_path())
 
-    def get_dependency_asked_path(self, dep, name=""):
-        """
-        Get where a dependency's own resolve wrote what is asked.
-
-        E.g. lockfile, overrides record, etc.
-        """
-        return os.path.join(
-            self.get_resolve_directory(),
-            self.make_requested_build_for(dep).id,
-            "golem",
-            "asked",
-            name,
+    def make_dependency_resolution_store(self, dep):
+        """Make the store of what a dependency's own resolve left behind."""
+        return resolution_store.ResolutionStore(
+            os.path.join(
+                self.get_resolve_directory(),
+                self.make_requested_build_for(dep).id,
+                resolution_store.GOLEM_DIRNAME,
+            )
         )
 
     def get_dependency_lock_path(self, dep):
         """Get where a dependency's own resolve wrote its lock."""
-        return self.get_dependency_asked_path(dep, lockfile.LOCK_FILENAME)
+        return self.make_dependency_resolution_store(dep).lock_path
 
     def merge_dependency_lock(self, dep):
         """
@@ -666,11 +695,7 @@ class Context:
         # Fold what the overrides changed below.
 
         self.get_overrides_record().merge(
-            overrides_record.OverridesRecord.read(
-                self.get_dependency_asked_path(
-                    dep, overrides_record.OVERRIDES_RECORD_FILENAME
-                )
-            )
+            self.make_dependency_resolution_store(dep).read_overrides_record()
         )
 
         # Add the dependency itself to the lock.
@@ -748,21 +773,18 @@ class Context:
                 )
             )
 
-    def write_asked_record(self, dep, build_location):
+    def write_resolution_record(self, dep, build_location):
         """
-        Write under a dependency's build directory what it is asked.
+        Write under a dependency's build directory what it was resolved against.
 
         The build and build profile manifests are written last, the build's before the
         build profile's, so a build profile is never stamped older than what it holds.
         """
         entry_id = self.make_requested_build_for(dep).id
-        asked = os.path.join(build_location, "golem", "asked")
-        helpers.make_directory(asked)
         below = self.lock.subtree(entry_id, condition.make_context_values(self))
-        Lockfile(locks=[below]).write(os.path.join(asked, lockfile.LOCK_FILENAME))
-        self.get_overrides_record().narrow(below.entries.keys()).write(
-            os.path.join(asked, overrides_record.OVERRIDES_RECORD_FILENAME)
-        )
+        resolution_store.ResolutionStore(
+            os.path.join(build_location, resolution_store.GOLEM_DIRNAME)
+        ).write(below, self.get_overrides_record().narrow(below.entries.keys()))
 
         build_manifest.BuildManifest.create(self.lock.entries[entry_id]).write_to_root(
             build_location
@@ -1444,15 +1466,16 @@ class Context:
     def options(context):
         context.load("compiler_c compiler_cxx qt5 cppfront")
         context.add_option("--project-dir", action="store", help="Project location")
-        # How a parent asks a dependency for what are the default exports. Absence
-        # keeps meaning every definition, so a plain build is untouched.
+        # Where a parent wrote what its consumers selected out of this build (see
+        # `export_selection_record`). Absence means nobody selected, which is a plain
+        # build and every definition.
         context.add_option(
-            "--use-default-exports",
-            action="store_true",
-            default=False,
+            "--selections",
+            action="store",
+            default="",
             help=argparse.SUPPRESS,
         )
-        # The export names requested to build a dependency
+        # The exports a user asks this project for, beside waf's own `--targets`.
         context.add_option(
             "--exports",
             action="store",
@@ -2232,15 +2255,15 @@ class Context:
         The manifest must hold everything the declaration asks for by the time this
         function is called.
         """
+        selected_exports = list(dep.imports)
+
         # Asking nothing is asking for the defaults the manifest holds.
-        if not dep.imports and not dep.targets:
-            asked_exports = manifest.resolve_defaults()
-        else:
-            asked_exports = dep.imports
+        if dep.has_an_empty_selection():
+            selected_exports = manifest.resolve_defaults() + selected_exports
 
         target_requests = [
             (export, target)
-            for export in asked_exports
+            for export in selected_exports
             for target in manifest.exports[export]
         ]
 
@@ -2314,15 +2337,11 @@ class Context:
         The merge is about adding what the folded dependency declares into the kept
         one.
         """
-        # When the folded dependency declares no import/target, it expands to the
-        # default imports/targets. So the kept dependency must declare none too.
-        if not folded.imports and not folded.targets:
-            kept.imports = []
-            kept.targets = []
-        # Otherwise, it just adds.
-        elif kept.imports or kept.targets:
-            kept.imports = helpers.filter_unique(kept.imports + folded.imports)
-            kept.targets = helpers.filter_unique(kept.targets + folded.targets)
+        # Two declarations of one dependency are two consumers. Their export selections
+        # are kept, even if empty, and the build decides what to produce.
+        kept.selections = kept.list_selections().merge(folded.list_selections())
+        kept.imports = kept.selections.list_imports()
+        kept.targets = kept.selections.list_targets()
 
         # A full clone serves a request for a shallow one, never the reverse.
         if not folded.shallow:
@@ -2476,7 +2495,19 @@ class Context:
                     artifacts_list.append(Artifact(abspath, relpath, path_build))
         return artifacts_list
 
-    def record_dependency_recipe(self, dep, source_path):
+    def record_dependency_content(self, dep, cached_dep):
+        """
+        Record the digest of the dependency's content, when no revision.
+
+        Empty digest if there is already a revision.
+        """
+        manager = get_dependency_manager(self.cache_configuration)
+
+        dep.resolved = dep.resolved.settle_content(
+            manager.read_fetched(cached_dep).content
+        )
+
+    def record_dependency_recipe(self, dep, cached_dep):
         """
         Record which recipes serve a dependency, in what it resolved to.
 
@@ -2488,7 +2519,7 @@ class Context:
             return
 
         # A dependency holding its own project file needs no recipe.
-        if project_file.holds_a_project(source_path):
+        if project_file.holds_a_project(cached_dep.source_path):
             return
 
         # Quietly: the sub-invocation about to run announces the recipe it uses.
@@ -2498,27 +2529,23 @@ class Context:
 
         dep.resolved = dep.resolved.settle_recipe(recipe)
 
-    def make_dep_request_options(self, dep):
+    def write_dep_selections(self, dep) -> str:
         """
-        Make options for what a dependency is being asked to build.
+        Write what the consumers of a dependency selected out of it, and return the
+        path.
 
-        Imports and targets travel in options of their own, because a script is handed
-        the targets alone and decides what to produce from them.
-
-        Naming neither asks the dependency for its own defaults.
+        One file per build entry invoked, under this project's build directory, named
+        after the entry (see `export_selection_record`).
         """
-        if not dep.imports and not dep.targets:
-            return ["--use-default-exports"]
+        path = self.make_golem_path(
+            os.path.join(
+                export_selection_record.SELECTIONS_DIRNAME,
+                self.make_requested_build_for(dep).id + ".json",
+            )
+        )
+        dep.list_selections().write(path)
 
-        options = []
-
-        if dep.imports:
-            options.append("--exports={}".format(",".join(dep.imports)))
-
-        if dep.targets:
-            options.append("--targets={}".format(",".join(dep.targets)))
-
-        return options
+        return path
 
     def run_dep_command(self, dep, command):
         """
@@ -2529,16 +2556,32 @@ class Context:
         with manager.lock_resource(manager.get_cached_resource(dep)):
             self.run_dep_invocation(dep, command, manager)
 
+    def should_the_source_be_refreshed(self, dep, command) -> bool:
+        """
+        Should the dependency's source be refreshed?
+
+        A source always needs a refresh before a build, because it can be left dirty
+        by a previous build.
+
+        But copied directories are a special case. They cannot be refreshed before a
+        build, because this requires access to their origin, which only a resolve can
+        do. And since they aren't repositories, they have no revision. Therefore,
+        they always need a refresh at resolve time in case they are out of date.
+        """
+        if dep.resolved.kind == source.SOURCE_TYPE_DIRECTORY:
+            return command == "resolve"
+
+        return command == "build"
+
     def run_dep_invocation(self, dep, command, manager):
 
-        should_clean_repo = False
+        should_refresh = self.should_the_source_be_refreshed(dep, command)
         if command == "resolve":
             Logs.info(
                 "Resolving {} ({})...".format(dep.get_display_name(), dep.version)
             )
         elif command == "build":
             Logs.info("Building {} ({})...".format(dep.get_display_name(), dep.version))
-            should_clean_repo = True
         else:
             Logs.info(
                 "Running {} on {} ({})...".format(
@@ -2546,8 +2589,10 @@ class Context:
                 )
             )
 
-        repo_path = manager.install(dep, refresh=should_clean_repo).source_path
-        self.record_dependency_recipe(dep, repo_path)
+        cached_dep = manager.install(dep, refresh=should_refresh)
+        repo_path = cached_dep.source_path
+        self.record_dependency_content(dep, cached_dep)
+        self.record_dependency_recipe(dep, cached_dep)
 
         if command == "resolve":
             build_path = os.path.join(
@@ -2561,32 +2606,29 @@ class Context:
             "--build-dir={}".format(build_path),
         ]
 
-        configure_options = (
-            path_options
-            + self.make_dep_request_options(dep)
-            + [
-                "--no-copy-artifacts",
-                "--no-copy-licenses",
-                "--no-cookbooks-fetch",
-                "--runtime-link={}".format(self.runtime_link(dep)),
-                "--runtime-variant={}".format(self.runtime_variant(dep)),
-                "--link={}".format(self.link(dep)),
-                # What the child is asked to build for. Its configure confirms
-                # it against its own compiler, as any request.
-                "--arch={}".format(self.get_arch()),
-                # What this build found, which the child is expected to find too:
-                # its resolve trusts these, its configure checks them.
-                "--resolved-compiler={}".format(self.compiler()),
-                "--resolved-arch={}".format(self.get_arch()),
-                "--variant={}".format(
-                    self.context.options.variant if not dep.variant else dep.variant[0]
-                ),
-                "--export",
-                "--only-update-dependencies-regex={}".format(
-                    self.get_only_update_dependencies_regex()
-                ),
-            ]
-        )
+        configure_options = path_options + [
+            "--selections={}".format(self.write_dep_selections(dep)),
+            "--no-copy-artifacts",
+            "--no-copy-licenses",
+            "--no-cookbooks-fetch",
+            "--runtime-link={}".format(self.runtime_link(dep)),
+            "--runtime-variant={}".format(self.runtime_variant(dep)),
+            "--link={}".format(self.link(dep)),
+            # What the child is asked to build for. Its configure confirms
+            # it against its own compiler, as any request.
+            "--arch={}".format(self.get_arch()),
+            # What this build found, which the child is expected to find too:
+            # its resolve trusts these, its configure checks them.
+            "--resolved-compiler={}".format(self.compiler()),
+            "--resolved-arch={}".format(self.get_arch()),
+            "--variant={}".format(
+                self.context.options.variant if not dep.variant else dep.variant[0]
+            ),
+            "--export",
+            "--only-update-dependencies-regex={}".format(
+                self.get_only_update_dependencies_regex()
+            ),
+        ]
 
         # The overlays are already layered into one file here; the sub-build gets
         # that result rather than the overlays, so it does not re-resolve them.
@@ -2650,8 +2692,6 @@ class Context:
                 '--force-version="{}"'.format(dep.resolved.version.reference)
             ]
 
-        dependencies_options = path_options + []
-
         command_options = path_options + []
 
         export_options = path_options + []
@@ -2665,12 +2705,6 @@ class Context:
         else:
             helpers.run_task(
                 helpers.make_golem_command("configure") + configure_options,
-                cwd=repo_path,
-            )
-
-        if command == "build":
-            helpers.run_task(
-                helpers.make_golem_command("dependencies") + dependencies_options,
                 cwd=repo_path,
             )
 
@@ -2829,19 +2863,21 @@ class Context:
     def make_module_index_path(self, path, decorated_target):
         return os.path.join(path, decorated_target + ".modules.json")
 
-    def make_module_index_artifact_from_context(self, config, decorated_target):
+    def find_module_index_artifacts(self, decorated_target):
+        """
+        Find the module index of a target, empty where the build wrote none.
 
-        decorated_target_path = os.path.dirname(decorated_target)
-        decorated_target_base = os.path.basename(decorated_target)
-
-        artifacts = []
-
+        Waf writes a module index from the modmap task of a target holding module
+        interfaces, and deletes it where there is none (see `clean_up_module_index`).
+        """
         module_index = self.make_module_index_path(
-            decorated_target_path, decorated_target_base
+            os.path.dirname(decorated_target), os.path.basename(decorated_target)
         )
-        artifacts.append(module_index)
 
-        return artifacts
+        if not os.path.exists(module_index):
+            return []
+
+        return [module_index]
 
     @staticmethod
     def default_artifacts_generator(decorated_target, config, context):
@@ -3025,7 +3061,13 @@ class Context:
             self.resolve_dependency(dep)
             return
 
+        self.make_dep_build_ready(dep, command)
+        self.use_dep(config, dep)
+
+    def make_dep_build_ready(self, dep, command) -> None:
+        """Build the dependency if something is missing and needed."""
         cached_dep = self.get_dep_cached_resource(dep)
+        self.refuse_a_dirty_source(dep, cached_dep)
 
         # Ensuring ahead of the sub-invocation if something is missing.
         readiness = self.read_build_readiness(dep, command)
@@ -3041,6 +3083,10 @@ class Context:
                     readiness.missing
                 )
             )
+
+        if readiness.needs_building and self.was_built_already(dep):
+            # Don't build a dependency found already built in this process.
+            readiness = replace(readiness, needs_building=False)
 
         if readiness.needs_building:
             if readiness.missing_artifacts:
@@ -3064,10 +3110,49 @@ class Context:
                 # built what this one waited for, and then there is nothing to do
                 # but read it.
                 if self.read_build_readiness(dep, command).needs_building:
-                    self.write_asked_record(dep, self.get_dep_build_location(dep))
+                    self.write_resolution_record(dep, self.get_dep_build_location(dep))
                     self.run_dep_command(dep, command)
+            self.record_the_built_selections(dep)
 
-        self.use_dep(config, dep)
+    def record_the_built_selections(self, dep) -> None:
+        """Record the selections a build of this entry covered."""
+        entry_id = self.make_requested_build_for(dep).id
+        covered = self.deps_built.get(entry_id)
+        selections = dep.list_selections()
+        self.deps_built[entry_id] = (
+            selections if covered is None else covered.merge(selections)
+        )
+
+    def was_built_already(self, dep) -> bool:
+        """
+        Whether every selection this dependency carries is already built.
+
+        A build invocation is meant to run once, and only if something is missing. It
+        runs with every selection the consumers made of it.
+        """
+        covered = self.deps_built.get(self.make_requested_build_for(dep).id)
+
+        return covered is not None and covered.covers(dep.list_selections())
+
+    def refuse_a_dirty_source(self, dep, cached_dep) -> None:
+        """
+        Refuse a copied source that no longer holds what was copied into it.
+
+        It is refused because a dirty source can't be trusted, and restoring it means
+        copying the origin again, which only a resolve does.
+        """
+        if dep.resolved.kind != source.SOURCE_TYPE_DIRECTORY:
+            return
+
+        if not directory_fetcher.was_dirtied(cached_dep.source_path):
+            return
+
+        raise RuntimeError(
+            "The copied source of {} was written into since it was copied.\n"
+            "Hint: only a resolve copies a directory. Run golem resolve.".format(
+                dep.get_display_name()
+            )
+        )
 
     def read_build_readiness(self, dep, command):
         """
@@ -3102,9 +3187,6 @@ class Context:
                     are_artifacts_availables = False
                     missing_artifacts.append(path)
         else:
-            are_artifacts_availables = False
-
-        if dep.is_non_git_directory():
             are_artifacts_availables = False
 
         return BuildReadiness(
@@ -4193,17 +4275,17 @@ class Context:
         """
         if self.script_building_config is None:
             raise RuntimeError(
-                "get_targets_to_build() answers for the definition whose script "
-                "is running, and no script is running"
+                "get_targets_to_build() names the targets of the definition whose "
+                "script is running, and no script is running"
             )
 
         targets = self.script_building_config.targets
-        asked_targets = self.get_asked_targets()
+        selected_targets = self.list_selected_targets()
 
-        if not asked_targets:
+        if not selected_targets:
             return list(targets)
 
-        return [target for target in targets if target in asked_targets]
+        return [target for target in targets if target in selected_targets]
 
     def build_arguments(self, task, targets_to_process, config):
         build_arguments = self.gather_build_arguments(
@@ -4924,10 +5006,13 @@ class Context:
             if options.get(key):
                 options[key] = target_platform.normalize_arch(options[key])
 
-        if not self.context.options.targets:
-            self.context.options.targets = options["targets"]
-        else:
-            options["targets"] = self.context.options.targets
+        for name in ("targets", "exports"):
+            # What this command names wins over what the configure saved, so
+            # `golem build --targets=` and `--exports=` answer on their own.
+            if not getattr(self.context.options, name):
+                setattr(self.context.options, name, options.get(name, ""))
+            else:
+                options[name] = getattr(self.context.options, name)
 
         options["output_file"] = self.context.options.output_file
 
@@ -5308,7 +5393,7 @@ class Context:
         """
         List the development artifacts of a dependency, for a golemfile.
 
-        A target names the export building it.
+        The export building a target is found from the target.
         """
         dep = self.find_dependency(dep_name)
 
@@ -5421,6 +5506,24 @@ class Context:
                 compile_commands_compiler_commands_path
             )
 
+    def read_selections(self):
+        """
+        Read what the consumers of this build selected out of it (see
+        `export_selection_record`).
+
+        A parent writes the file before it invokes handing the path in the options.
+        """
+        if self.selections is None:
+            self.selections = export_selection_record.ExportSelectionRecord.read(
+                self.context.options.selections
+            )
+
+        return self.selections
+
+    def has_an_empty_selection(self) -> bool:
+        """Whether one of the consumers selected nothing."""
+        return self.read_selections().holds_an_empty_one()
+
     def narrow_to_default_exports(self, names):
         """
         Narrow project's declared default exports when asking for the defaults.
@@ -5433,24 +5536,42 @@ class Context:
         """
         declared = self.project.default_exports
 
-        if not self.context.options.use_default_exports or not declared:
+        if not self.has_an_empty_selection() or not declared:
             return names
 
         return [name for name in names if name in declared]
 
-    def get_asked_exports(self):
-        """Get the exports `--exports` asks for, empty when it asks for none."""
-        if not self.context.options.exports:
-            return []
+    def list_selected_exports(self):
+        """
+        List every export selected, empty when none is.
 
-        return self.context.options.exports.split(",")
+        `--exports` is the user's own, where the record holds what the consumers of
+        this build selected, and the two are added.
+        """
+        selected_exports = self.read_selections().list_imports()
 
-    def get_asked_targets(self):
-        """Get the targets `--targets` asks for, empty when it asks for none."""
-        if not self.context.options.targets:
-            return []
+        if self.context.options.exports:
+            selected_exports = (
+                self.context.options.exports.split(",") + selected_exports
+            )
 
-        return self.context.options.targets.split(",")
+        return helpers.filter_unique(selected_exports)
+
+    def list_selected_targets(self):
+        """
+        List every target selected, empty when none is.
+
+        `--targets` is the user's own, where the record holds what the consumers of
+        this build selected, and the two are added.
+        """
+        selected_targets = self.read_selections().list_targets()
+
+        if self.context.options.targets:
+            selected_targets = (
+                self.context.options.targets.split(",") + selected_targets
+            )
+
+        return helpers.filter_unique(selected_targets)
 
     def find_exported_library(self, export):
         """
@@ -5477,25 +5598,30 @@ class Context:
 
         return None
 
-    def resolve_asked_exports(self):
+    def resolve_selected_exports(self):
         """
-        Resolve the asked exports from both `--targets` and `--exports`.
+        Resolve the selected exports from the selections and from the options.
 
         Answers what the project holds.
         """
-        asked_exports = self.get_asked_exports()
-        asked_targets = self.get_asked_targets()
+        selected_exports = self.list_selected_exports()
+        selected_targets = self.list_selected_targets()
 
-        if not asked_exports and not asked_targets:
-            return self.narrow_to_default_exports(
+        # A consumer selecting nothing is answered with the defaults. And it adds to
+        # what the other consumers selected.
+        from_defaults = []
+        if self.has_an_empty_selection() or not (selected_exports or selected_targets):
+            from_defaults = self.narrow_to_default_exports(
                 [export.name for export in self.project.exports]
             )
 
         owning_exports = [
-            export for export in map(self.find_owning_export, asked_targets) if export
+            export
+            for export in map(self.find_owning_export, selected_targets)
+            if export
         ]
 
-        return helpers.filter_unique(asked_exports + owning_exports)
+        return helpers.filter_unique(from_defaults + selected_exports + owning_exports)
 
     def merge_export_config_against_build_condition(self, export, exporting=False):
         found_definition = None
@@ -5508,9 +5634,9 @@ class Context:
         )
 
     def export(self):
-        asked_exports = self.resolve_asked_exports()
+        selected_exports = self.resolve_selected_exports()
         for export in self.project.exports:
-            if export.name in asked_exports:
+            if export.name in selected_exports:
 
                 config = self.merge_export_config_against_build_condition(
                     export, exporting=True
@@ -5636,9 +5762,12 @@ class Context:
             for definition in self.project.definitions
         }
 
-    def resolve_asked_targets(self):
+    def resolve_selected_targets(self):
         """
-        Resolve the asked targets from both `--targets` and `--exports`.
+        Resolve the selected targets from the selections and from the options.
+
+        `--selections` is a set of selections from the consumer projets in a
+        dependency tree. They contain both exports and targets.
 
         `--targets` names the targets directly
 
@@ -5646,8 +5775,8 @@ class Context:
 
         Answers what the project holds.
         """
-        asked_exports = self.get_asked_exports()
-        asked_targets = self.get_asked_targets()
+        selected_exports = self.list_selected_exports()
+        selected_targets = self.list_selected_targets()
 
         targets_by_definition = self.map_targets_by_definition()
 
@@ -5657,39 +5786,37 @@ class Context:
         self.refuse_an_export_with_no_declared_library()
         self.refuse_an_export_target_no_library_builds()
 
-        # When nothing is asked, the request is everything the project builds,
-        # narrowed by the defaults.
-        if not asked_exports and not asked_targets:
+        # A consumer selecting nothing is answered with the defaults. And it adds to
+        # what the other consumers selected.
+        from_defaults = []
+        if self.has_an_empty_selection() or not (selected_exports or selected_targets):
             wanted = self.narrow_to_default_exports(
                 [definition.name for definition in self.project.definitions]
             )
 
-            return helpers.filter_unique(
-                [
-                    target
-                    for definition in self.project.definitions
-                    if definition.name in wanted
-                    for target in self.get_targets_from_task(definition)
-                ]
-            )
+            from_defaults = [
+                target
+                for definition in self.project.definitions
+                if definition.name in wanted
+                for target in self.get_targets_from_task(definition)
+            ]
 
         self.refuse_unknown_names(
-            asked_exports, [export.name for export in self.project.exports], "export"
+            selected_exports, [export.name for export in self.project.exports], "export"
         )
         self.refuse_unknown_names(
-            asked_targets,
+            selected_targets,
             helpers.filter_unique(sum(targets_by_definition.values(), [])),
             "target",
         )
 
-        # The two halves are one request added together, so an export asks for
-        # every target it publishes and a target asks for itself.
         return helpers.filter_unique(
-            list(asked_targets)
+            from_defaults
+            + list(selected_targets)
             + [
                 target
                 for export in self.project.exports
-                if export.name in asked_exports
+                if export.name in selected_exports
                 for target in self.get_targets_from_task(export)
             ]
         )
@@ -5709,9 +5836,9 @@ class Context:
         return [target for target in targets if target in of_this_pass]
 
     @staticmethod
-    def refuse_unknown_names(asked, known, kind):
-        """Refuse an asked name this project does not know."""
-        for name in asked:
+    def refuse_unknown_names(names, known, kind):
+        """Refuse a selected name this project does not know."""
+        for name in names:
             if name in known:
                 continue
 
@@ -5953,9 +6080,7 @@ class Context:
                     )
                 )
 
-            module_index_artifacts = self.make_module_index_artifact_from_context(
-                export_target_config, decorated_target
-            )
+            module_index_artifacts = self.find_module_index_artifacts(decorated_target)
 
             for artifact in module_index_artifacts:
                 export_target_config.artifacts.append(
@@ -6525,7 +6650,7 @@ class Context:
             available_tasks = self.get_tasks_of_the_pass()
 
         targets_to_process = self.narrow_to_the_targets_of_this_pass(
-            self.resolve_asked_targets(), available_tasks
+            self.resolve_selected_targets(), available_tasks
         )
 
         return self.get_tasks_from_targets(
@@ -6592,7 +6717,7 @@ class Context:
             )
         return found_export_task
 
-    def get_packages_to_process(self, asked_packages=None):
+    def get_packages_to_process(self, selected_packages=None):
 
         packages_to_process = dict()
         tasks_and_targets = self.get_tasks_and_targets_to_process(
@@ -6626,7 +6751,7 @@ class Context:
 
         return list(packages_to_process.values())
 
-    def get_asked_packages(self):
+    def list_selected_packages(self):
         return (
             self.context.options.packages.split(",")
             if self.context.options.packages
@@ -6691,7 +6816,30 @@ class Context:
 
         print("Done")
 
+    def build_dependencies_from_the_lock(self):
+        """
+        Build every dependency the lock records, deepest first, one build per entry.
+
+        One build covers every arrow pointing at the entry, the selections travelling
+        to the child which adds them together.
+        """
+        if self.lock is None:
+            return
+
+        for entry_id in reversed(
+            self.lock.list_entry_ids_in_the_subtree(self.lock.dependencies)
+        ):
+            self.make_dep_build_ready(
+                Dependency.from_lock_entry(
+                    self.lock.entry(entry_id),
+                    self.lock.list_arrows_pointing_at(entry_id),
+                ),
+                "build",
+            )
+
     def dependencies(self):
+        self.build_dependencies_from_the_lock()
+
         tasks_and_targets = self.get_tasks_and_targets_to_process()
         for task, targets_to_process in tasks_and_targets:
             config, _ = self.iterate_over_task(

@@ -49,7 +49,7 @@ def test_the_spellings_of_one_architecture_agree():
     )
 
 
-def test_arm_answers_to_both_of_its_names():
+def test_arm_is_normalized_from_both_of_its_names():
     # Apple says arm64 and GNU says aarch64. Both have to arrive somewhere.
     assert (
         target_platform.normalize_arch("arm64")
@@ -114,7 +114,7 @@ def test_nothing_normalizes_to_nothing():
     assert target_platform.normalize_arch(None) == ""
 
 
-def test_an_unknown_architecture_has_no_capability_rather_than_no_answer():
+def test_an_unknown_architecture_has_an_empty_capability_rather_than_none():
     # Empty means "say nothing and let the toolchain use its own default",
     # which is right for a native build. None would mean a crash later.
     capability = target_platform.arch_capability("sparc64")
@@ -198,7 +198,7 @@ def test_a_system_that_emulates_another_is_not_called_the_other(monkeypatch):
     assert target_platform.host_osystem() == "cygwin"
 
 
-def test_an_operating_system_answers_to_the_names_people_use():
+def test_an_operating_system_is_normalized_from_the_names_people_use():
     # 'osx' is what Golem itself said before the rename, so it has to keep
     # working, and 'iphoneos' is what the runtime code already reports.
     assert (
@@ -502,7 +502,7 @@ def test_a_family_on_its_own_settles_nothing():
     assert RISCV.settle("") == ("", None)
 
 
-def test_a_coarse_answer_admits_what_it_did_not_rule_out():
+def test_a_coarse_compiler_target_admits_what_it_did_not_rule_out():
     # It could not say armv6 or armv7 -- only uname knows and uname is
     # describing the host -- so the request settles exactly that much.
     assert ARM_CROSS.settle("armv7-eabihf") == ("armv7-eabihf", None)
@@ -517,7 +517,9 @@ def test_a_coarse_answer_admits_what_it_did_not_rule_out():
         ("x86_64", target_platform.Refusal.FAMILY),
     ],
 )
-def test_a_coarse_answer_still_refuses_what_it_did_rule_out(requested, expected):
+def test_a_coarse_compiler_target_still_refuses_what_it_did_rule_out(
+    requested, expected
+):
     # Which of the compiler's answers the request contradicts, not the words
     # someone will put around it.
     assert ARM_CROSS.settle(requested) == ("", expected)
@@ -552,7 +554,7 @@ def test_nothing_established_is_not_a_disagreement():
         ("arm-linux-gnueabi", "x86_64", ("armv5-eabi", "armv7-eabi")),
     ],
 )
-def test_an_answer_lists_the_targets_it_leaves_open(triple, machine, expected):
+def test_a_compiler_target_lists_the_targets_it_leaves_open(triple, machine, expected):
     target = target_platform.CompilerTarget.from_triple(triple, machine)
 
     assert target.admitted == expected
@@ -601,7 +603,7 @@ def test_a_compiler_names_the_abi_its_triple_could_not(macros, expected):
         {"__riscv_xlen": "128", "__riscv_float_abi_double": "1"},
     ],
 )
-def test_macros_that_name_no_architecture_name_none(macros):
+def test_macros_holding_no_architecture_resolve_to_nothing(macros):
     assert target_platform.macro_arch(macros) == ""
 
 
@@ -615,13 +617,13 @@ def test_every_abi_a_compiler_can_report_has_a_canonical_name():
             assert named in target_platform.CANONICAL_ARCHS
 
 
-def test_a_second_source_completes_an_answer_that_named_no_target():
+def test_a_second_source_completes_a_compiler_target_holding_no_arch():
     target = target_platform.CompilerTarget.from_triple("riscv64-linux-gnu", "riscv64")
 
     assert target.completed_by("riscv64-lp64d").arch == "riscv64-lp64d"
 
 
-def test_a_second_source_never_overrides_an_answer_that_did():
+def test_a_second_source_never_overrides_a_compiler_target_holding_one():
     target = target_platform.CompilerTarget(arch="x86_64")
 
     assert target.completed_by("aarch64") is target

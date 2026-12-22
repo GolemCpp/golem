@@ -16,11 +16,13 @@ from example_project import copy_example_project
 from example_project import get_examples_tmp_dir
 from example_project import prepare_example_project
 from example_project import program_path
+from example_project import find_build_directory
 from example_project import find_lock_entry
 from example_project import read_dependency_lock
 from example_project import read_locks
 from example_project import run_binary
 from example_project import run_golem
+from example_project import static_library_name
 from example_project import REQUESTED_ARCH
 from example_project import TARGET_LINE
 from host import require_cxx_compiler
@@ -287,6 +289,11 @@ def test_advanced_example_resolves_dependencies_builds_and_runs(example_tmp_path
     ]
 
 
+def arrow_ids(arrows):
+    """The entries a lock's arrows point at, in order."""
+    return [asked["id"] for asked in arrows]
+
+
 def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     example_tmp_path,
 ):
@@ -318,7 +325,7 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
 
     # Two declared, four resolved: the formatter and the clock come up through
     # what the logger and the metrics export.
-    assert set(lock["dependencies"]) == {
+    assert set(arrow_ids(lock["dependencies"])) == {
         asked["directory+../sources/logger"],
         asked["directory+../sources/metrics"],
     }
@@ -327,8 +334,19 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     # arrows onto it and one build of it.
     formatter = asked["directory+../formatter"]
     for consumer in ("directory+../sources/logger", "directory+../sources/metrics"):
-        assert entries[asked[consumer]]["dependencies"] == [formatter]
-    assert entries[formatter]["dependencies"] == [asked["directory+../clock"]]
+        assert arrow_ids(entries[asked[consumer]]["dependencies"]) == [formatter]
+
+    # The two consumers take different exports out of that one entry, which the
+    # arrows carry and the request does not: the logger names an import, the
+    # metrics names none and is given the formatter's default.
+    logger_arrow = entries[asked["directory+../sources/logger"]]["dependencies"][0]
+    metrics_arrow = entries[asked["directory+../sources/metrics"]]["dependencies"][0]
+    assert logger_arrow["imports"] == ["formatter-loud"]
+    assert "imports" not in metrics_arrow
+
+    assert arrow_ids(entries[formatter]["dependencies"]) == [
+        asked["directory+../clock"]
+    ]
     assert entries[asked["directory+../clock"]]["dependencies"] == []
 
     # A directory is asked as the project file spells it, and resolves to an
@@ -339,7 +357,15 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     # What the formatter was built against, as a lock of its own under its
     # build directory: the clock, as the formatter asked for it.
     formatter_asked = read_dependency_lock(cache_dir, entries[formatter]["built"])
-    assert formatter_asked["dependencies"] == [asked["directory+../clock"]]
+    assert arrow_ids(formatter_asked["dependencies"]) == [asked["directory+../clock"]]
+
+    # One build of the formatter covers both asks, therefore its build directory
+    # holds the library each consumer links against.
+    formatter_bin = find_build_directory(cache_dir, entries[formatter]["built"]) / "bin"
+    assert {path.name for path in formatter_bin.iterdir()} == {
+        static_library_name("formatter-debug"),
+        static_library_name("formatter-loud-debug"),
+    }
 
     binary = program_path(project_dir, "hello-lock-debug")
     assert binary.exists()
@@ -350,7 +376,7 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     # The clock counts the lines it stamps and the count lives in the clock, so
     # two lines counted in order is one build of it serving both consumers.
     assert result.stdout.splitlines() == [
-        "[1] hello from the logger",
+        "[1] HELLO FROM THE LOGGER",
         "[2] 42 requests",
     ]
 

@@ -9,6 +9,7 @@ from golemcpp.golem.build_profile import BuildProfile
 from golemcpp.golem import cache_directory
 from golemcpp.golem import resource_manifest
 from golemcpp.golem import cache_manager
+from golemcpp.golem.fetched import Fetched
 from golemcpp.golem.resource import Resource
 from golemcpp.golem.resource_manifest import ResourceKind, ResourceManifest
 from golemcpp.golem.resolved_version import ResolvedVersion
@@ -494,7 +495,7 @@ def test_guard_refresh_records_the_source_it_was_refreshed_onto(tmp_path):
     created_at = ResourceManifest.read_from_root(cached.path).created_at
 
     manager, moved = make_installed_tool(tmp_path, reference="v2")
-    root = manager.guard_refresh(moved, lambda path: None)
+    root = manager.guard_refresh(moved, lambda path: Fetched())
 
     assert root == moved.path
     manifest = ResourceManifest.read_from_root(root)
@@ -513,7 +514,7 @@ def test_guard_refresh_only_marks_an_unchanged_resource_as_used(tmp_path, monkey
         lambda cached_resource: written.append(cached_resource.path),
     )
 
-    manager.guard_refresh(cached, lambda path: None)
+    manager.guard_refresh(cached, lambda path: Fetched())
 
     assert written == []
     assert (
@@ -525,7 +526,7 @@ def test_guard_refresh_only_marks_an_unchanged_resource_as_used(tmp_path, monkey
 def test_guard_refresh_names_a_resource_that_lost_its_manifest(tmp_path):
     manager, cached = make_installed_tool(tmp_path)
 
-    manager.guard_refresh(cached, lambda path: None)
+    manager.guard_refresh(cached, lambda path: Fetched())
 
     assert ResourceManifest.read_from_root(cached.path).cache_key == "demo"
 
@@ -537,6 +538,7 @@ def test_guard_refresh_records_only_once_the_refresh_ran(tmp_path):
     def refresh(path):
         order.append("refresh")
         order.append(ResourceManifest.read_from_root(path))
+        return Fetched()
 
     manager.guard_refresh(cached, refresh)
 
@@ -777,3 +779,80 @@ def test_removing_a_build_profile_leaves_the_resource_over_it(tmp_path):
     # The resource itself is untouched, because a dead build is not a dead
     # source.
     assert os.path.isdir(cached.path)
+
+
+# -- what a refresh onto another content leaves ------------------------------
+
+
+def make_installed_directory(tmp_path, content="a1b2c3d4"):
+    """A copied directory in the cache, its manifest recording what it holds."""
+    cache_dir = cache_directory.CacheDirectory(location=str(tmp_path / "cache"))
+    manager = make_classic_manager(cache_dir)
+    resource = Resource(
+        kind=ResourceKind.DEPENDENCY,
+        cache_key="@mylib@tmp@_local_",
+        source=Source.for_directory((tmp_path / "origin").resolve().as_uri()),
+    )
+    cached = manager.make_cached_resource(cache_dir, resource)
+    os.makedirs(cached.source_path, exist_ok=True)
+    manager.write_manifest(cached, fetched=Fetched(content=content))
+    return manager, cached
+
+
+def seed_build_profile(manager, cached, variant="debug"):
+    """Make a build profile directory with one build under it."""
+    build_profile_root = manager.make_build_profile_directory(
+        cached.path, make_build_profile(variant)
+    )
+    build_manifest.BuildProfileManifest.create(
+        make_build_profile(variant)
+    ).write_to_root(build_profile_root)
+    seed_build(build_profile_root, "c02d5f88")
+    return build_profile_root
+
+
+def test_a_refresh_onto_another_content_removes_every_build_profile(tmp_path, capsys):
+    manager, cached = make_installed_directory(tmp_path, content="a1b2c3d4")
+    debug = seed_build_profile(manager, cached, variant="debug")
+    release = seed_build_profile(manager, cached, variant="release")
+
+    manager.guard_refresh(cached, lambda path: Fetched(content="e5f6a7b8"))
+
+    # Every profile, since one change of content reaches all of them.
+    assert not os.path.exists(debug)
+    assert not os.path.exists(release)
+    assert os.path.isdir(cached.source_path)
+    assert "Content of @mylib@tmp@_local_ changed" in capsys.readouterr().out
+
+
+def test_a_refresh_onto_the_same_content_keeps_the_build_profiles(tmp_path):
+    # Where a dirtied copy comes back, the bytes the builds were made from.
+    manager, cached = make_installed_directory(tmp_path, content="a1b2c3d4")
+    build_profile_root = seed_build_profile(manager, cached)
+
+    manager.guard_refresh(cached, lambda path: Fetched(content="a1b2c3d4"))
+
+    assert os.path.isdir(build_profile_root)
+
+
+def test_a_refresh_landing_on_no_content_keeps_the_build_profiles(tmp_path):
+    # An empty digest means nothing was digested, as an origin that is gone
+    # leaves it, therefore nothing is known about what the root holds.
+    manager, cached = make_installed_directory(tmp_path, content="a1b2c3d4")
+    build_profile_root = seed_build_profile(manager, cached)
+
+    manager.guard_refresh(cached, lambda path: Fetched())
+
+    assert os.path.isdir(build_profile_root)
+
+
+def test_a_refresh_of_a_source_named_by_a_revision_keeps_the_build_profiles(tmp_path):
+    # A revision names a root of its own, so nothing under this one was made
+    # from bytes that moved.
+    manager, cached = make_installed_tool(tmp_path)
+    manager.write_manifest(cached)
+    build_profile_root = seed_build_profile(manager, cached)
+
+    manager.guard_refresh(cached, lambda path: Fetched(head="9e71b04a"))
+
+    assert os.path.isdir(build_profile_root)

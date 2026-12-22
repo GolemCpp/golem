@@ -16,7 +16,7 @@ def test_for_repository_preserves_location_and_resolved_version():
     assert source.type == "git"
 
 
-def test_a_source_nothing_resolved_names_no_version():
+def test_a_source_nothing_resolved_holds_no_version():
     # The Null Object, as on Locator: a copied directory reaches this.
     assert not Source.for_repository("https://host/r.git").resolved
     assert not Source.for_directory("file:///tmp/mylib").resolved

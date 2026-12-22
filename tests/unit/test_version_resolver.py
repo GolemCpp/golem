@@ -221,7 +221,7 @@ def test_a_resolution_naming_only_a_reference_is_not_resolved_for_a_commit(monke
     )
 
 
-def test_a_resolution_naming_a_commit_is_answer_enough_either_way(monkeypatch):
+def test_a_resolution_naming_a_commit_is_enough_either_way(monkeypatch):
     requested = RequestedSource.for_repository(
         "https://host/json.git", version="v3.12.0"
     )
@@ -240,7 +240,7 @@ def test_a_resolution_naming_a_commit_is_answer_enough_either_way(monkeypatch):
 
 
 @pytest.mark.parametrize("version", ["^99.0.0", "develp"])
-def test_a_version_nothing_answers_is_refused(monkeypatch, version):
+def test_a_version_no_ref_and_no_range_matches_is_refused(monkeypatch, version):
     # Raised while the version asked for is still at hand, rather than handed to
     # git as a revision it cannot resolve either.
     monkeypatch.setattr(version_resolver.helpers, "read_git", lambda args, cwd: "")
@@ -250,7 +250,7 @@ def test_a_version_nothing_answers_is_refused(monkeypatch, version):
             RequestedSource.for_repository("https://host/r.git", version)
         )
 
-    assert "answers version '{}'".format(version) in str(error.value)
+    assert "matches version '{}'".format(version) in str(error.value)
     assert "https://host/r.git" in str(error.value)
 
 
@@ -295,7 +295,7 @@ def test_a_remote_advertising_no_head_is_refused(monkeypatch, version):
             RequestedSource.for_repository("https://host/r.git", version)
         )
 
-    assert "answers version '{}'".format(version) in str(error.value)
+    assert "matches version '{}'".format(version) in str(error.value)
 
 
 # -- one remote read once for a whole resolve -------------------------------
@@ -410,4 +410,4 @@ def test_asking_for_any_release_requires_one_to_exist(monkeypatch):
             RequestedSource.for_repository("https://host/r.git", "*")
         )
 
-    assert "answers version '*'" in str(error.value)
+    assert "matches version '*'" in str(error.value)
