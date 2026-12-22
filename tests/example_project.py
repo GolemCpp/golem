@@ -200,7 +200,7 @@ def read_dependency_lock(cache_dir: Path, built: str) -> dict[str, object]:
     Two builds asked exactly the same thing carry one `built` name under two
     keys, therefore a caller passes a name no other build directory holds.
     """
-    pattern = f"*/*/{built}/golem/asked/golemfile.lock"
+    pattern = f"*/*/{built}/golem/resolution/golemfile.lock"
     paths = sorted(cache_dir.glob(pattern))
     assert len(paths) == 1, "one build directory is named {}: {}".format(built, paths)
 

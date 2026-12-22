@@ -60,8 +60,8 @@ Each dependency was built in the cache, under its own key, its own build profile
 ```text
 cache/<key>/linux~x86_64~gcc-15.2.0~sh~d~st~d/<built>/
 ├── golem/
-│   └── asked/
-│       └── golemfile.lock     what this build was asked, its own subtree of the tree above
+│   └── resolution/
+│       └── golemfile.lock     what this build was resolved against, its own subtree of the tree above
 ├── bin/
 ├── include/
 └── exports/

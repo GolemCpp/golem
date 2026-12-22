@@ -961,7 +961,7 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
     context.get_dep_build_location = lambda dep: "/tmp/repo/build"
     context.make_requested_build_for = lambda dep: SimpleNamespace(id="deadbeef")
     context.get_pending_lock_path = (
-        lambda: "/tmp/build/golem/asked/golemfile.lock.pending"
+        lambda: "/tmp/build/golem/resolution/golemfile.lock.pending"
     )
     context.get_resolve_directory = lambda: "/tmp/build/golem/resolve"
     context.get_only_update_dependencies_regex = lambda: ""
@@ -1021,7 +1021,7 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
         "--build-dir={}".format(os.path.join("/tmp/build/golem/resolve", "deadbeef"))
         in calls[0]
     )
-    assert "--lock=/tmp/build/golem/asked/golemfile.lock.pending" in calls[0]
+    assert "--lock=/tmp/build/golem/resolution/golemfile.lock.pending" in calls[0]
     assert "--selections=/tmp/build/golem/selections/deadbeef.json" in calls[0]
     assert "--export" in calls[0]
     assert not any(arg.startswith("--export=") for arg in calls[0])
@@ -1117,7 +1117,7 @@ def run_dep_command_for_a_build(monkeypatch, answers):
     remaining = list(answers)
     context.read_build_readiness = lambda dep, command: remaining.pop(0)
     context.get_dep_build_location = lambda dep: "/tmp/built"
-    context.write_asked_record = lambda dep, path: None
+    context.write_resolution_record = lambda dep, path: None
     context.use_dep = lambda config, dep: None
 
     built = []
@@ -1141,7 +1141,7 @@ def test_walking_one_dependency_three_times_builds_it_once(monkeypatch):
         needs_building=True, missing_artifacts=["libdemo.a"]
     )
     context.get_dep_build_location = lambda dep: "/tmp/built"
-    context.write_asked_record = lambda dep, path: None
+    context.write_resolution_record = lambda dep, path: None
     context.use_dep = lambda config, dep: None
     built = []
     context.run_dep_command = lambda dep, command: built.append(command)
@@ -1166,7 +1166,7 @@ def test_a_build_runs_again_for_a_selection_it_did_not_cover(monkeypatch):
         needs_building=True
     )
     context.get_dep_build_location = lambda dep: "/tmp/built"
-    context.write_asked_record = lambda dep, path: None
+    context.write_resolution_record = lambda dep, path: None
     context.use_dep = lambda config, dep: None
     built = []
     context.run_dep_command = lambda dep, command: built.append(command)
@@ -2099,7 +2099,7 @@ def test_a_definition_building_one_target_is_handed_to_waf():
     )
 
 
-def test_a_target_of_the_imported_export_is_asked_for_once():
+def test_a_target_of_an_imported_export_is_requested_once():
     # The import expands to the same pair the target names, so the overlap
     # collapses rather than reading one configuration twice.
     dep = Dependency(name="blob", imports="alpha", targets=["alpha"])
@@ -2307,13 +2307,13 @@ def test_the_targets_a_user_selected_add_to_what_the_consumers_selected():
     assert context.list_selected_targets() == ["beta", "alpha"]
 
 
-def test_an_export_the_option_names_resolves_to_itself():
+def test_a_selected_export_resolves_to_itself():
     assert make_selection_context(exports="multi").resolve_selected_exports() == [
         "multi"
     ]
 
 
-def test_a_request_of_targets_alone_names_the_exports_building_them():
+def test_a_selection_of_targets_alone_resolves_to_the_exports_publishing_them():
     assert make_selection_context(targets="beta").resolve_selected_exports() == [
         "multi"
     ]
@@ -2619,7 +2619,7 @@ def test_a_dependency_reads_the_lock_its_consumer_wrote_under_its_build_director
     context = make_lock_path_context(is_root=False)
 
     assert context.get_lock_path() == absolute_path(
-        "proj", "build", "golem", "asked", "golemfile.lock"
+        "proj", "build", "golem", "resolution", "golemfile.lock"
     )
 
 
@@ -2628,7 +2628,7 @@ def test_the_pending_lock_stays_under_the_build_directory():
     context = make_lock_path_context(is_root=True)
 
     assert context.get_pending_lock_path() == absolute_path(
-        "proj", "build", "golem", "asked", "golemfile.lock.pending"
+        "proj", "build", "golem", "resolution", "golemfile.lock.pending"
     )
 
 
@@ -2643,7 +2643,7 @@ def test_two_declarations_coming_to_one_invocation_are_one_key():
     )
 
 
-def test_two_declarations_asking_for_different_exports_are_two_keys():
+def test_two_declarations_selecting_different_exports_are_two_keys():
     first = declare_dependency(repository="https://host/json.git", imports="core")
     second = declare_dependency(repository="https://host/json.git", imports="headers")
 
@@ -2923,11 +2923,11 @@ def make_overrides_record_context(tmp_path, lock=None):
     return context
 
 
-def test_the_overrides_record_sits_with_the_ask_record(tmp_path):
+def test_the_overrides_record_sits_in_the_resolution_beside_the_lock(tmp_path):
     context = make_overrides_record_context(tmp_path)
 
     assert context.get_overrides_record_path() == os.path.join(
-        str(tmp_path), "golem", "asked", "overrides.json"
+        str(tmp_path), "golem", "resolution", "overrides.json"
     )
 
 
@@ -3034,7 +3034,9 @@ def test_a_build_directory_and_the_build_profile_over_it_each_get_a_manifest(tmp
     context = make_context_over_a_build(tmp_path, entry)
     build_location = str(tmp_path / "build_profile" / entry.built)
 
-    context.write_asked_record(dep=make_dep_of_a_build(), build_location=build_location)
+    context.write_resolution_record(
+        dep=make_dep_of_a_build(), build_location=build_location
+    )
 
     profile_manifest = build_manifest.BuildProfileManifest.read_from_root(
         str(tmp_path / "build_profile")
@@ -3059,7 +3061,9 @@ def test_a_level_is_never_stamped_older_than_what_sits_under_it(tmp_path):
     cached_resource = make_cached_resource_of_a_build(tmp_path)
     build_location = str(tmp_path / "build_profile" / entry.built)
 
-    context.write_asked_record(dep=make_dep_of_a_build(), build_location=build_location)
+    context.write_resolution_record(
+        dep=make_dep_of_a_build(), build_location=build_location
+    )
 
     build_profile = build_manifest.BuildProfileManifest.read_from_root(
         str(tmp_path / "build_profile")
@@ -3112,7 +3116,7 @@ def test_using_a_dependency_is_recorded_at_every_level_naming_it(tmp_path):
     entry = make_lock_entry()
     context = make_context_over_a_build(tmp_path, entry)
     cached_resource = make_cached_resource_of_a_build(tmp_path)
-    context.write_asked_record(
+    context.write_resolution_record(
         dep=make_dep_of_a_build(),
         build_location=str(tmp_path / "build_profile" / entry.built),
     )
@@ -3147,7 +3151,7 @@ def test_nothing_is_recorded_in_a_read_only_cache(tmp_path):
     entry = make_lock_entry()
     context = make_context_over_a_build(tmp_path, entry)
     cached_resource = make_cached_resource_of_a_build(tmp_path, is_read_only=True)
-    context.write_asked_record(
+    context.write_resolution_record(
         dep=make_dep_of_a_build(),
         build_location=str(tmp_path / "build_profile" / entry.built),
     )

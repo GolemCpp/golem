@@ -11,14 +11,15 @@ VALUE_NORMALIZERS = {
     "arch": target_platform.normalize_arch,
 }
 
-# The four a consumer settles for a dependency.
-# The rest are the host's or the toolchain's, so nobody asks for them on a dependency.
-ASKED_FIELDS = ("link", "runtime_link", "runtime_variant", "variant")
+# A request names four of a build profile's seven fields, and a consumer settles them
+# for a dependency. The other three are the host's and the toolchain's, so nobody asks
+# for them on a dependency.
+REQUESTED_BUILD_PROFILE_FIELDS = ("link", "runtime_link", "runtime_variant", "variant")
 
 # Every value a `when(...)` is evaluated against.
 # They are also the fields a lock's `resolved_for` can name.
 # Adding one means valuing it in `make_context_values` below.
-CONTEXT_FIELDS = ASKED_FIELDS + (
+CONTEXT_FIELDS = REQUESTED_BUILD_PROFILE_FIELDS + (
     "osystem",
     "arch",
     "compiler",
@@ -27,11 +28,11 @@ CONTEXT_FIELDS = ASKED_FIELDS + (
 )
 
 
-def make_asked_values(context, dependency=None):
+def make_requested_build_profile_values(context, dependency=None):
     """
     Value every field a consumer project settles for a dependency.
 
-    One entry per `ASKED_FIELDS`, which is why they sit together.
+    One entry per `REQUESTED_BUILD_PROFILE_FIELDS`, which is why they sit together.
     """
     return {
         "link": context.link(dependency),
@@ -48,7 +49,7 @@ def make_context_values(context):
     One entry per `CONTEXT_FIELDS`, which is why they sit together.
     """
     return {
-        **make_asked_values(context),
+        **make_requested_build_profile_values(context),
         "osystem": context.osname(),
         "arch": context.get_arch(),
         "compiler": context.compiler(),

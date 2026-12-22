@@ -93,7 +93,7 @@ class LockEntry:
         change some.
         """
         own_context = dict(context)
-        for name in condition.ASKED_FIELDS:
+        for name in condition.REQUESTED_BUILD_PROFILE_FIELDS:
             if getattr(self.request, name):
                 own_context[name] = getattr(self.request, name)
         return own_context
@@ -241,7 +241,7 @@ class Lock:
             self.entries[entry_id], built=lock_built_digest.digest_record(record)
         )
 
-    def make_asked_record(self, entry_id: str, context: dict) -> dict:
+    def make_built_record(self, entry_id: str, context: dict) -> dict:
         """
         Make a record of what's asked on the dependency we are resolving.
 
@@ -263,7 +263,7 @@ class Lock:
         a leaf is named before whatever asks for it.
         """
         for entry_id in reversed(self.list_entry_ids_in_the_subtree(self.dependencies)):
-            self.settle_built(entry_id, self.make_asked_record(entry_id, context))
+            self.settle_built(entry_id, self.make_built_record(entry_id, context))
 
     def merge(self, other: "Lock") -> None:
         """

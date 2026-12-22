@@ -98,7 +98,7 @@ def test_an_entry_whose_id_does_not_digest_its_request_is_refused():
         LockEntry.from_dict(recorded)
 
 
-def test_two_asks_of_one_source_are_two_entries():
+def test_two_requests_of_one_source_are_two_entries():
     lock, _, c, d_plain, d_flagged = make_chain()
 
     assert d_plain.id != d_flagged.id
@@ -202,7 +202,7 @@ def conditioned_on(entry, *names):
     return replace(entry, resolved=replace(entry.resolved, conditioned_on=names))
 
 
-def test_a_subtree_lock_holds_what_its_entry_was_asked():
+def test_a_subtree_lock_holds_the_values_its_entry_was_resolved_for():
     # The build is asked static and the entry asked shared, therefore the lock
     # written under that dependency holds shared, and holds no field its own
     # conditions never named.
@@ -227,7 +227,7 @@ def test_a_lock_answers_for_what_it_and_its_dependencies_are_conditioned_on():
     }
 
 
-def test_an_entry_is_built_under_the_digest_of_what_it_was_asked():
+def test_an_entry_is_built_under_the_digest_of_its_record():
     lock, b, *_ = make_chain()
 
     lock.settle_built(b.id, {"configuration": {}, "options": {}})
@@ -246,23 +246,23 @@ def served_by(entry, digest, revision, cookbook="@recipes@golemcpp@github.com#v2
     return replace(entry, resolved=replace(entry.resolved, recipe=(link,)))
 
 
-def test_an_ask_record_is_the_entry_whole_and_the_lock_below():
+def test_a_built_record_is_the_entry_whole_and_the_lock_below():
     # Nothing is left out for being said elsewhere. The overrides are absent
     # rather than exempt, since they live in a file of their own.
     lock, b, *_ = make_chain()
 
-    record = lock.make_asked_record(b.id, make_values())
+    record = lock.make_built_record(b.id, make_values())
 
     assert list(record) == ["request", "resolved", "lock"]
     assert record["request"] == b.request.to_dict()
     assert record["resolved"] == b.resolved.to_dict()
 
 
-def test_an_ask_record_holds_a_lock_and_not_the_file_carrying_one():
+def test_a_built_record_holds_a_lock_and_not_the_file_carrying_one():
     # The format's own version would otherwise name every build directory.
     lock, b, *_ = make_chain()
 
-    record = lock.make_asked_record(b.id, make_values())
+    record = lock.make_built_record(b.id, make_values())
 
     assert set(record["lock"]) == {"resolved_for", "dependencies", "entries"}
 
@@ -271,7 +271,7 @@ def test_a_digest_of_a_record_skips_what_the_record_declares():
     lock, b, _, d_plain, _ = make_chain()
     lock.add(served_by(d_plain, "aa11", "c0ffee1"))
 
-    record = lock.make_asked_record(b.id, make_values())
+    record = lock.make_built_record(b.id, make_values())
     recorded = json.dumps(record)
     digested = json.dumps(lock_built_digest.drop_not_in_built(record))
 
@@ -404,7 +404,7 @@ def test_a_source_resolved_twice_is_a_conflict():
 
 def test_a_lockfile_round_trips_through_disk(tmp_path):
     lock, *_ = make_chain()
-    path = tmp_path / "golem" / "asked" / lockfile.LOCK_FILENAME
+    path = tmp_path / "golem" / "resolution" / lockfile.LOCK_FILENAME
     written = Lockfile(locks=[lock])
 
     written.write(str(path))

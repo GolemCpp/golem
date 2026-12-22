@@ -19,6 +19,7 @@ import os
 from dataclasses import dataclass
 from dataclasses import field
 
+from golemcpp.golem.resolution_store import ResolutionStore
 from golemcpp.golem.resource_manifest import utc_now
 
 # The file that describes a level below a resource in cache.
@@ -27,9 +28,9 @@ MANIFEST_FILENAME = "manifest.json"
 # Manifest current format.
 MANIFEST_VERSION = 1
 
-# Path of the lock a build was built against.
+# Path of the lock a build was built against, under the build directory.
 # The manifest gives this path instead of copying the lock.
-ASKED_LOCK_SUBPATH = "golem/asked/golemfile.lock"
+RESOLUTION_LOCK_SUBPATH = ResolutionStore().lock_path
 
 
 def manifest_path(level_root: str) -> str:
@@ -169,7 +170,7 @@ class BuildManifest(LevelManifest):
     built: str = ""
     request: dict = field(default_factory=dict)
     resolved: dict = field(default_factory=dict)
-    lock: str = ASKED_LOCK_SUBPATH
+    lock: str = RESOLUTION_LOCK_SUBPATH
 
     KIND = "build"
 
@@ -201,5 +202,5 @@ class BuildManifest(LevelManifest):
             "built": data.get("built", ""),
             "request": dict(data.get("request", {})),
             "resolved": dict(data.get("resolved", {})),
-            "lock": data.get("lock", ASKED_LOCK_SUBPATH),
+            "lock": data.get("lock", RESOLUTION_LOCK_SUBPATH),
         }

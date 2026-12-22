@@ -30,6 +30,7 @@ from golemcpp.golem import export_selection
 from golemcpp.golem import export_selection_record
 from golemcpp.golem import build_manifest
 from golemcpp.golem import cache_configuration
+from golemcpp.golem import resolution_store
 from golemcpp.golem import resource_manifest
 from golemcpp.golem.configuration import Configuration
 from golemcpp.golem.cache_manager import get_cache_manager
@@ -381,9 +382,9 @@ class Context:
 
         self.settle_dependency_identities()
 
-    def get_asked_path(self, name=""):
-        """Get the path of the record of what this build was asked, `golem/asked/`."""
-        return self.make_golem_path(os.path.join("asked", name))
+    def make_resolution_store(self):
+        """Make the store of what this build was resolved against."""
+        return resolution_store.ResolutionStore(self.make_golem_path(""))
 
     def get_lock_path(self):
         """
@@ -394,19 +395,19 @@ class Context:
         """
         if self.is_root_project():
             return os.path.join(self.get_project_dir(), lockfile.LOCK_FILENAME)
-        return self.get_asked_path(lockfile.LOCK_FILENAME)
+        return self.make_resolution_store().lock_path
 
     def get_pending_lock_path(self):
         """
         Get the path of the lock under work, while resolving dependencies.
         """
-        return self.get_asked_path(lockfile.LOCK_FILENAME + ".pending")
+        return self.make_resolution_store().pending_lock_path
 
     def get_overrides_record_path(self):
         """
         Get the path of the overrides record.
         """
-        return self.get_asked_path(overrides_record.OVERRIDES_RECORD_FILENAME)
+        return self.make_resolution_store().overrides_record_path
 
     def get_overrides_record(self):
         """
@@ -510,10 +511,13 @@ class Context:
         This takes into account both what the declaration requires and what the project
         asks.
 
-        It writes one value per `condition.ASKED_FIELDS`, so the two evolve together.
+        It writes one value per `condition.REQUESTED_BUILD_PROFILE_FIELDS`, so the
+        two evolve together.
         """
         effective = copy.deepcopy(dependency)
-        for name, value in condition.make_asked_values(self, dependency).items():
+        for name, value in condition.make_requested_build_profile_values(
+            self, dependency
+        ).items():
             setattr(effective, name, [value])
         return effective
 
@@ -654,23 +658,19 @@ class Context:
         """
         Lockfile(locks=[self.lock]).write(self.get_pending_lock_path())
 
-    def get_dependency_asked_path(self, dep, name=""):
-        """
-        Get where a dependency's own resolve wrote what is asked.
-
-        E.g. lockfile, overrides record, etc.
-        """
-        return os.path.join(
-            self.get_resolve_directory(),
-            self.make_requested_build_for(dep).id,
-            "golem",
-            "asked",
-            name,
+    def make_dependency_resolution_store(self, dep):
+        """Make the store of what a dependency's own resolve left behind."""
+        return resolution_store.ResolutionStore(
+            os.path.join(
+                self.get_resolve_directory(),
+                self.make_requested_build_for(dep).id,
+                resolution_store.GOLEM_DIRNAME,
+            )
         )
 
     def get_dependency_lock_path(self, dep):
         """Get where a dependency's own resolve wrote its lock."""
-        return self.get_dependency_asked_path(dep, lockfile.LOCK_FILENAME)
+        return self.make_dependency_resolution_store(dep).lock_path
 
     def merge_dependency_lock(self, dep):
         """
@@ -695,11 +695,7 @@ class Context:
         # Fold what the overrides changed below.
 
         self.get_overrides_record().merge(
-            overrides_record.OverridesRecord.read(
-                self.get_dependency_asked_path(
-                    dep, overrides_record.OVERRIDES_RECORD_FILENAME
-                )
-            )
+            self.make_dependency_resolution_store(dep).read_overrides_record()
         )
 
         # Add the dependency itself to the lock.
@@ -777,21 +773,18 @@ class Context:
                 )
             )
 
-    def write_asked_record(self, dep, build_location):
+    def write_resolution_record(self, dep, build_location):
         """
-        Write under a dependency's build directory what it is asked.
+        Write under a dependency's build directory what it was resolved against.
 
         The build and build profile manifests are written last, the build's before the
         build profile's, so a build profile is never stamped older than what it holds.
         """
         entry_id = self.make_requested_build_for(dep).id
-        asked = os.path.join(build_location, "golem", "asked")
-        helpers.make_directory(asked)
         below = self.lock.subtree(entry_id, condition.make_context_values(self))
-        Lockfile(locks=[below]).write(os.path.join(asked, lockfile.LOCK_FILENAME))
-        self.get_overrides_record().narrow(below.entries.keys()).write(
-            os.path.join(asked, overrides_record.OVERRIDES_RECORD_FILENAME)
-        )
+        resolution_store.ResolutionStore(
+            os.path.join(build_location, resolution_store.GOLEM_DIRNAME)
+        ).write(below, self.get_overrides_record().narrow(below.entries.keys()))
 
         build_manifest.BuildManifest.create(self.lock.entries[entry_id]).write_to_root(
             build_location
@@ -3117,7 +3110,7 @@ class Context:
                 # built what this one waited for, and then there is nothing to do
                 # but read it.
                 if self.read_build_readiness(dep, command).needs_building:
-                    self.write_asked_record(dep, self.get_dep_build_location(dep))
+                    self.write_resolution_record(dep, self.get_dep_build_location(dep))
                     self.run_dep_command(dep, command)
             self.record_the_built_selections(dep)
 
@@ -6724,7 +6717,7 @@ class Context:
             )
         return found_export_task
 
-    def get_packages_to_process(self, asked_packages=None):
+    def get_packages_to_process(self, selected_packages=None):
 
         packages_to_process = dict()
         tasks_and_targets = self.get_tasks_and_targets_to_process(
@@ -6758,7 +6751,7 @@ class Context:
 
         return list(packages_to_process.values())
 
-    def get_asked_packages(self):
+    def list_selected_packages(self):
         return (
             self.context.options.packages.split(",")
             if self.context.options.packages
