@@ -156,6 +156,13 @@ def program_path(project_dir: Path, program_name: str) -> Path:
     return project_dir / "build" / "bin" / f"{program_name}{suffix}"
 
 
+def static_library_name(name: str) -> str:
+    """The file name a static library of `name` is built under on this platform."""
+    if sys.platform.startswith("win32"):
+        return f"{name}.lib"
+    return f"lib{name}.a"
+
+
 def run_binary(binary: Path, project_dir: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [str(binary)],
@@ -199,6 +206,16 @@ def read_dependency_lock(cache_dir: Path, built: str) -> dict[str, object]:
 
     with paths[0].open(encoding="utf-8") as handle:
         return json.load(handle)["locks"][0]
+
+
+def find_build_directory(cache_dir: Path, built: str) -> Path:
+    """
+    Find a build directory in the cache by the `built` name a lock holds for it.
+    """
+    paths = sorted(cache_dir.glob(f"*/*/{built}"))
+    assert len(paths) == 1, "one build directory is named {}: {}".format(built, paths)
+
+    return paths[0]
 
 
 def find_lock_entry(project_dir: Path, source: str) -> dict[str, object]:

@@ -1,6 +1,12 @@
 def configure(project):
 
-    project.dependency(name="formatter", directory="../formatter", link="static")
+    # Asking an import asks the formatter a matching export specifically.
+    project.dependency(
+        name="formatter",
+        directory="../formatter",
+        link="static",
+        imports="formatter-loud",
+    )
 
     project.library(
         name="logger",

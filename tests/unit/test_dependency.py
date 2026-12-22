@@ -18,6 +18,8 @@ from golemcpp.golem.locator import Locator
 from golemcpp.golem import safe_part
 from golemcpp.golem.resource_manager import make_revision_part
 from golemcpp.golem.version_resolver import VersionResolver
+from golemcpp.golem.export_selection_record import ExportSelection
+from golemcpp.golem.export_selection_record import ExportSelectionRecord
 from golemcpp.golem.dependency_arrow import DependencyArrow
 from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem.lockfile import LockEntry
@@ -608,9 +610,25 @@ def test_what_a_dependency_landed_on_is_reported_in_one_line():
     assert reported == ["json: ^3.0.0 -> v3.12.0 ({})".format(STUB_REVISION)]
 
 
-def test_a_dependency_is_read_back_from_an_entry_and_one_of_its_arrows():
+def test_a_declaration_is_one_selection_of_its_imports_and_its_targets():
+    dependency = declared(name="blob", imports=["alpha"], targets=["one"])
+
+    assert dependency.list_selections() == ExportSelectionRecord(
+        selections=(ExportSelection(imports=("alpha",), targets=("one",)),)
+    )
+    assert not dependency.has_an_empty_selection()
+
+
+def test_a_declaration_naming_neither_is_one_empty_selection():
+    assert declared(name="blob").list_selections() == ExportSelectionRecord(
+        selections=(ExportSelection(),)
+    )
+    assert declared(name="blob").has_an_empty_selection()
+
+
+def test_a_dependency_is_read_back_from_an_entry_and_its_arrows():
     # A golemfile below the root is not read for this. The entry records how
-    # the build was asked for and the arrow what is consumed from it.
+    # the build was asked for and the arrows what is consumed from it.
     entry = LockEntry(
         request=RequestedBuild(
             location="git+https://github.com/example/clock.git#^1.0.0",
@@ -630,7 +648,13 @@ def test_a_dependency_is_read_back_from_an_entry_and_one_of_its_arrows():
     )
 
     dep = Dependency.from_lock_entry(
-        entry, DependencyArrow(id=entry.id, imports=("core",), targets=("tools",))
+        entry,
+        [
+            DependencyArrow(
+                id=entry.id,
+                selection=ExportSelection(imports=("core",), targets=("tools",)),
+            )
+        ],
     )
 
     assert dep.link == ["static"]
@@ -646,3 +670,41 @@ def test_a_dependency_is_read_back_from_an_entry_and_one_of_its_arrows():
     # The identity names it in a message, since a declared name is local to the
     # golemfile that wrote it.
     assert dep.get_display_name() == "clock"
+
+
+def test_every_arrow_pointing_at_one_entry_comes_back_as_one_dependency():
+    # One entry is one build, therefore the selections ride along for the child to
+    # add together, and `imports` with `targets` hold what that build produces.
+    entry = LockEntry(
+        request=RequestedBuild(location="git+https://host/clock.git#^1.0.0"),
+        resolved=BuildResolution(
+            locator="https://host/clock.git",
+            kind="git",
+            identity=SourceId.parse("@clock@example@github.com"),
+            version=ResolvedVersion(reference="v1.2.0", revision="ab" * 20),
+        ),
+        built="deadbeef",
+    )
+
+    dep = Dependency.from_lock_entry(
+        entry,
+        [
+            DependencyArrow(id=entry.id),
+            DependencyArrow(id=entry.id, selection=ExportSelection(imports=("core",))),
+            DependencyArrow(
+                id=entry.id,
+                selection=ExportSelection(targets=("tools",), imports=("core",)),
+            ),
+        ],
+    )
+
+    assert dep.imports == ["core"]
+    assert dep.targets == ["tools"]
+    assert dep.list_selections().selections == (
+        ExportSelection(),
+        ExportSelection(imports=("core",)),
+        ExportSelection(imports=("core",), targets=("tools",)),
+    )
+    # One of them selected nothing, which is what the dependency's own defaults
+    # answer, and only the dependency knows those.
+    assert dep.has_an_empty_selection()

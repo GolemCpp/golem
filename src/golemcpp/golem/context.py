@@ -26,6 +26,8 @@ from waflib.Tools import msvc
 
 from golemcpp.golem.module import Module
 from golemcpp.golem.cache_configuration import get_cache_configuration
+from golemcpp.golem import export_selection
+from golemcpp.golem import export_selection_record
 from golemcpp.golem import build_manifest
 from golemcpp.golem import cache_configuration
 from golemcpp.golem import resource_manifest
@@ -128,7 +130,14 @@ class Context:
 
         self.compiler_commands = []
         self.deps_to_resolve = []
-        self.deps_built = []
+
+        # Records build invocations, meant to run once, and only if something is
+        # missing. By entry id, each holding the selections its build covered.
+        self.deps_built = {}
+
+        # What the consumers of this build selected out of it, read from the file a
+        # parent named on the command line. None until something reads it.
+        self.selections = None
 
         self.version = Version(
             working_dir=self.get_project_dir(), build_number=self.get_build_number()
@@ -621,8 +630,10 @@ class Context:
         """Make the arrow from what is asked of the dependency."""
         return DependencyArrow(
             id=self.make_requested_build_for(dependency).id,
-            imports=tuple(dependency.imports),
-            targets=tuple(dependency.targets),
+            selection=export_selection.ExportSelection(
+                imports=tuple(dependency.imports),
+                targets=tuple(dependency.targets),
+            ),
         )
 
     def make_lock_entry(self, dependency, dependencies=(), conditioned_on=()):
@@ -1462,15 +1473,16 @@ class Context:
     def options(context):
         context.load("compiler_c compiler_cxx qt5 cppfront")
         context.add_option("--project-dir", action="store", help="Project location")
-        # How a parent asks a dependency for what are the default exports. Absence
-        # keeps meaning every definition, so a plain build is untouched.
+        # Where a parent wrote what its consumers selected out of this build (see
+        # `export_selection_record`). Absence means nobody selected, which is a plain
+        # build and every definition.
         context.add_option(
-            "--use-default-exports",
-            action="store_true",
-            default=False,
+            "--selections",
+            action="store",
+            default="",
             help=argparse.SUPPRESS,
         )
-        # The export names requested to build a dependency
+        # The exports a user asks this project for, beside waf's own `--targets`.
         context.add_option(
             "--exports",
             action="store",
@@ -2250,15 +2262,15 @@ class Context:
         The manifest must hold everything the declaration asks for by the time this
         function is called.
         """
+        selected_exports = list(dep.imports)
+
         # Asking nothing is asking for the defaults the manifest holds.
-        if not dep.imports and not dep.targets:
-            asked_exports = manifest.resolve_defaults()
-        else:
-            asked_exports = dep.imports
+        if dep.has_an_empty_selection():
+            selected_exports = manifest.resolve_defaults() + selected_exports
 
         target_requests = [
             (export, target)
-            for export in asked_exports
+            for export in selected_exports
             for target in manifest.exports[export]
         ]
 
@@ -2332,15 +2344,11 @@ class Context:
         The merge is about adding what the folded dependency declares into the kept
         one.
         """
-        # When the folded dependency declares no import/target, it expands to the
-        # default imports/targets. So the kept dependency must declare none too.
-        if not folded.imports and not folded.targets:
-            kept.imports = []
-            kept.targets = []
-        # Otherwise, it just adds.
-        elif kept.imports or kept.targets:
-            kept.imports = helpers.filter_unique(kept.imports + folded.imports)
-            kept.targets = helpers.filter_unique(kept.targets + folded.targets)
+        # Two declarations of one dependency are two consumers. Their export selections
+        # are kept, even if empty, and the build decides what to produce.
+        kept.selections = kept.list_selections().merge(folded.list_selections())
+        kept.imports = kept.selections.list_imports()
+        kept.targets = kept.selections.list_targets()
 
         # A full clone serves a request for a shallow one, never the reverse.
         if not folded.shallow:
@@ -2528,27 +2536,23 @@ class Context:
 
         dep.resolved = dep.resolved.settle_recipe(recipe)
 
-    def make_dep_request_options(self, dep):
+    def write_dep_selections(self, dep) -> str:
         """
-        Make options for what a dependency is being asked to build.
+        Write what the consumers of a dependency selected out of it, and return the
+        path.
 
-        Imports and targets travel in options of their own, because a script is handed
-        the targets alone and decides what to produce from them.
-
-        Naming neither asks the dependency for its own defaults.
+        One file per build entry invoked, under this project's build directory, named
+        after the entry (see `export_selection_record`).
         """
-        if not dep.imports and not dep.targets:
-            return ["--use-default-exports"]
+        path = self.make_golem_path(
+            os.path.join(
+                export_selection_record.SELECTIONS_DIRNAME,
+                self.make_requested_build_for(dep).id + ".json",
+            )
+        )
+        dep.list_selections().write(path)
 
-        options = []
-
-        if dep.imports:
-            options.append("--exports={}".format(",".join(dep.imports)))
-
-        if dep.targets:
-            options.append("--targets={}".format(",".join(dep.targets)))
-
-        return options
+        return path
 
     def run_dep_command(self, dep, command):
         """
@@ -2609,32 +2613,29 @@ class Context:
             "--build-dir={}".format(build_path),
         ]
 
-        configure_options = (
-            path_options
-            + self.make_dep_request_options(dep)
-            + [
-                "--no-copy-artifacts",
-                "--no-copy-licenses",
-                "--no-cookbooks-fetch",
-                "--runtime-link={}".format(self.runtime_link(dep)),
-                "--runtime-variant={}".format(self.runtime_variant(dep)),
-                "--link={}".format(self.link(dep)),
-                # What the child is asked to build for. Its configure confirms
-                # it against its own compiler, as any request.
-                "--arch={}".format(self.get_arch()),
-                # What this build found, which the child is expected to find too:
-                # its resolve trusts these, its configure checks them.
-                "--resolved-compiler={}".format(self.compiler()),
-                "--resolved-arch={}".format(self.get_arch()),
-                "--variant={}".format(
-                    self.context.options.variant if not dep.variant else dep.variant[0]
-                ),
-                "--export",
-                "--only-update-dependencies-regex={}".format(
-                    self.get_only_update_dependencies_regex()
-                ),
-            ]
-        )
+        configure_options = path_options + [
+            "--selections={}".format(self.write_dep_selections(dep)),
+            "--no-copy-artifacts",
+            "--no-copy-licenses",
+            "--no-cookbooks-fetch",
+            "--runtime-link={}".format(self.runtime_link(dep)),
+            "--runtime-variant={}".format(self.runtime_variant(dep)),
+            "--link={}".format(self.link(dep)),
+            # What the child is asked to build for. Its configure confirms
+            # it against its own compiler, as any request.
+            "--arch={}".format(self.get_arch()),
+            # What this build found, which the child is expected to find too:
+            # its resolve trusts these, its configure checks them.
+            "--resolved-compiler={}".format(self.compiler()),
+            "--resolved-arch={}".format(self.get_arch()),
+            "--variant={}".format(
+                self.context.options.variant if not dep.variant else dep.variant[0]
+            ),
+            "--export",
+            "--only-update-dependencies-regex={}".format(
+                self.get_only_update_dependencies_regex()
+            ),
+        ]
 
         # The overlays are already layered into one file here; the sub-build gets
         # that result rather than the overlays, so it does not re-resolve them.
@@ -3116,19 +3117,27 @@ class Context:
                 if self.read_build_readiness(dep, command).needs_building:
                     self.write_asked_record(dep, self.get_dep_build_location(dep))
                     self.run_dep_command(dep, command)
-            self.deps_built.append(self.make_dep_build_key(dep))
+            self.record_the_built_selections(dep)
 
-    def make_dep_build_key(self, dep):
-        """Make the key that uniquely identifies a build invocation."""
-        return (
-            self.make_requested_build_for(dep).id,
-            tuple(dep.imports),
-            tuple(dep.targets),
+    def record_the_built_selections(self, dep) -> None:
+        """Record the selections a build of this entry covered."""
+        entry_id = self.make_requested_build_for(dep).id
+        covered = self.deps_built.get(entry_id)
+        selections = dep.list_selections()
+        self.deps_built[entry_id] = (
+            selections if covered is None else covered.merge(selections)
         )
 
     def was_built_already(self, dep) -> bool:
-        """Has a build already run for this ask in this process?"""
-        return self.make_dep_build_key(dep) in self.deps_built
+        """
+        Whether every selection this dependency carries is already built.
+
+        A build invocation is meant to run once, and only if something is missing. It
+        runs with every selection the consumers made of it.
+        """
+        covered = self.deps_built.get(self.make_requested_build_for(dep).id)
+
+        return covered is not None and covered.covers(dep.list_selections())
 
     def refuse_a_dirty_source(self, dep, cached_dep) -> None:
         """
@@ -4276,12 +4285,12 @@ class Context:
             )
 
         targets = self.script_building_config.targets
-        asked_targets = self.get_asked_targets()
+        selected_targets = self.list_selected_targets()
 
-        if not asked_targets:
+        if not selected_targets:
             return list(targets)
 
-        return [target for target in targets if target in asked_targets]
+        return [target for target in targets if target in selected_targets]
 
     def build_arguments(self, task, targets_to_process, config):
         build_arguments = self.gather_build_arguments(
@@ -5002,10 +5011,13 @@ class Context:
             if options.get(key):
                 options[key] = target_platform.normalize_arch(options[key])
 
-        if not self.context.options.targets:
-            self.context.options.targets = options["targets"]
-        else:
-            options["targets"] = self.context.options.targets
+        for name in ("targets", "exports"):
+            # What this command names wins over what the configure saved, so
+            # `golem build --targets=` and `--exports=` answer on their own.
+            if not getattr(self.context.options, name):
+                setattr(self.context.options, name, options.get(name, ""))
+            else:
+                options[name] = getattr(self.context.options, name)
 
         options["output_file"] = self.context.options.output_file
 
@@ -5499,6 +5511,24 @@ class Context:
                 compile_commands_compiler_commands_path
             )
 
+    def read_selections(self):
+        """
+        Read what the consumers of this build selected out of it (see
+        `export_selection_record`).
+
+        A parent writes the file before it invokes handing the path in the options.
+        """
+        if self.selections is None:
+            self.selections = export_selection_record.ExportSelectionRecord.read(
+                self.context.options.selections
+            )
+
+        return self.selections
+
+    def has_an_empty_selection(self) -> bool:
+        """Whether one of the consumers selected nothing."""
+        return self.read_selections().holds_an_empty_one()
+
     def narrow_to_default_exports(self, names):
         """
         Narrow project's declared default exports when asking for the defaults.
@@ -5511,24 +5541,42 @@ class Context:
         """
         declared = self.project.default_exports
 
-        if not self.context.options.use_default_exports or not declared:
+        if not self.has_an_empty_selection() or not declared:
             return names
 
         return [name for name in names if name in declared]
 
-    def get_asked_exports(self):
-        """Get the exports `--exports` asks for, empty when it asks for none."""
-        if not self.context.options.exports:
-            return []
+    def list_selected_exports(self):
+        """
+        List every export selected, empty when none is.
 
-        return self.context.options.exports.split(",")
+        `--exports` is the user's own, where the record holds what the consumers of
+        this build selected, and the two are added.
+        """
+        selected_exports = self.read_selections().list_imports()
 
-    def get_asked_targets(self):
-        """Get the targets `--targets` asks for, empty when it asks for none."""
-        if not self.context.options.targets:
-            return []
+        if self.context.options.exports:
+            selected_exports = (
+                self.context.options.exports.split(",") + selected_exports
+            )
 
-        return self.context.options.targets.split(",")
+        return helpers.filter_unique(selected_exports)
+
+    def list_selected_targets(self):
+        """
+        List every target selected, empty when none is.
+
+        `--targets` is the user's own, where the record holds what the consumers of
+        this build selected, and the two are added.
+        """
+        selected_targets = self.read_selections().list_targets()
+
+        if self.context.options.targets:
+            selected_targets = (
+                self.context.options.targets.split(",") + selected_targets
+            )
+
+        return helpers.filter_unique(selected_targets)
 
     def find_exported_library(self, export):
         """
@@ -5555,25 +5603,30 @@ class Context:
 
         return None
 
-    def resolve_asked_exports(self):
+    def resolve_selected_exports(self):
         """
-        Resolve the asked exports from both `--targets` and `--exports`.
+        Resolve the selected exports from the selections and from the options.
 
         Answers what the project holds.
         """
-        asked_exports = self.get_asked_exports()
-        asked_targets = self.get_asked_targets()
+        selected_exports = self.list_selected_exports()
+        selected_targets = self.list_selected_targets()
 
-        if not asked_exports and not asked_targets:
-            return self.narrow_to_default_exports(
+        # A consumer selecting nothing is answered with the defaults. And it adds to
+        # what the other consumers selected.
+        from_defaults = []
+        if self.has_an_empty_selection() or not (selected_exports or selected_targets):
+            from_defaults = self.narrow_to_default_exports(
                 [export.name for export in self.project.exports]
             )
 
         owning_exports = [
-            export for export in map(self.find_owning_export, asked_targets) if export
+            export
+            for export in map(self.find_owning_export, selected_targets)
+            if export
         ]
 
-        return helpers.filter_unique(asked_exports + owning_exports)
+        return helpers.filter_unique(from_defaults + selected_exports + owning_exports)
 
     def merge_export_config_against_build_condition(self, export, exporting=False):
         found_definition = None
@@ -5586,9 +5639,9 @@ class Context:
         )
 
     def export(self):
-        asked_exports = self.resolve_asked_exports()
+        selected_exports = self.resolve_selected_exports()
         for export in self.project.exports:
-            if export.name in asked_exports:
+            if export.name in selected_exports:
 
                 config = self.merge_export_config_against_build_condition(
                     export, exporting=True
@@ -5714,9 +5767,12 @@ class Context:
             for definition in self.project.definitions
         }
 
-    def resolve_asked_targets(self):
+    def resolve_selected_targets(self):
         """
-        Resolve the asked targets from both `--targets` and `--exports`.
+        Resolve the selected targets from the selections and from the options.
+
+        `--selections` is a set of selections from the consumer projets in a
+        dependency tree. They contain both exports and targets.
 
         `--targets` names the targets directly
 
@@ -5724,8 +5780,8 @@ class Context:
 
         Answers what the project holds.
         """
-        asked_exports = self.get_asked_exports()
-        asked_targets = self.get_asked_targets()
+        selected_exports = self.list_selected_exports()
+        selected_targets = self.list_selected_targets()
 
         targets_by_definition = self.map_targets_by_definition()
 
@@ -5735,39 +5791,37 @@ class Context:
         self.refuse_an_export_with_no_declared_library()
         self.refuse_an_export_target_no_library_builds()
 
-        # When nothing is asked, the request is everything the project builds,
-        # narrowed by the defaults.
-        if not asked_exports and not asked_targets:
+        # A consumer selecting nothing is answered with the defaults. And it adds to
+        # what the other consumers selected.
+        from_defaults = []
+        if self.has_an_empty_selection() or not (selected_exports or selected_targets):
             wanted = self.narrow_to_default_exports(
                 [definition.name for definition in self.project.definitions]
             )
 
-            return helpers.filter_unique(
-                [
-                    target
-                    for definition in self.project.definitions
-                    if definition.name in wanted
-                    for target in self.get_targets_from_task(definition)
-                ]
-            )
+            from_defaults = [
+                target
+                for definition in self.project.definitions
+                if definition.name in wanted
+                for target in self.get_targets_from_task(definition)
+            ]
 
         self.refuse_unknown_names(
-            asked_exports, [export.name for export in self.project.exports], "export"
+            selected_exports, [export.name for export in self.project.exports], "export"
         )
         self.refuse_unknown_names(
-            asked_targets,
+            selected_targets,
             helpers.filter_unique(sum(targets_by_definition.values(), [])),
             "target",
         )
 
-        # The two halves are one request added together, so an export asks for
-        # every target it publishes and a target asks for itself.
         return helpers.filter_unique(
-            list(asked_targets)
+            from_defaults
+            + list(selected_targets)
             + [
                 target
                 for export in self.project.exports
-                if export.name in asked_exports
+                if export.name in selected_exports
                 for target in self.get_targets_from_task(export)
             ]
         )
@@ -5787,9 +5841,9 @@ class Context:
         return [target for target in targets if target in of_this_pass]
 
     @staticmethod
-    def refuse_unknown_names(asked, known, kind):
-        """Refuse an asked name this project does not know."""
-        for name in asked:
+    def refuse_unknown_names(names, known, kind):
+        """Refuse a selected name this project does not know."""
+        for name in names:
             if name in known:
                 continue
 
@@ -6603,7 +6657,7 @@ class Context:
             available_tasks = self.get_tasks_of_the_pass()
 
         targets_to_process = self.narrow_to_the_targets_of_this_pass(
-            self.resolve_asked_targets(), available_tasks
+            self.resolve_selected_targets(), available_tasks
         )
 
         return self.get_tasks_from_targets(
@@ -6771,7 +6825,10 @@ class Context:
 
     def build_dependencies_from_the_lock(self):
         """
-        Build every dependency the lock records, deepest first, one build per ask.
+        Build every dependency the lock records, deepest first, one build per entry.
+
+        One build covers every arrow pointing at the entry, the selections travelling
+        to the child which adds them together.
         """
         if self.lock is None:
             return
@@ -6779,11 +6836,13 @@ class Context:
         for entry_id in reversed(
             self.lock.list_entry_ids_in_the_subtree(self.lock.dependencies)
         ):
-            entry = self.lock.entry(entry_id)
-            for arrow in self.lock.list_arrows_pointing_at(entry_id):
-                self.make_dep_build_ready(
-                    Dependency.from_lock_entry(entry, arrow), "build"
-                )
+            self.make_dep_build_ready(
+                Dependency.from_lock_entry(
+                    self.lock.entry(entry_id),
+                    self.lock.list_arrows_pointing_at(entry_id),
+                ),
+                "build",
+            )
 
     def dependencies(self):
         self.build_dependencies_from_the_lock()

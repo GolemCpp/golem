@@ -7,7 +7,7 @@ Each one is a Golem project of its own:
 | source | what it does | declared by |
 | --- | --- | --- |
 | [clock](clock) | stamps a line | [formatter](formatter) |
-| [formatter](formatter) | prefixes a message with a stamp | [logger](logger), [metrics](metrics) |
+| [formatter](formatter) | prefixes a message with a stamp, quietly or loudly | [logger](logger), [metrics](metrics) |
 | [logger](logger) | writes a formatted line | [../lock](../lock) |
 | [metrics](metrics) | writes a formatted count | [../lock](../lock) |
 

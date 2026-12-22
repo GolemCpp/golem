@@ -6,6 +6,7 @@ import pytest
 from golemcpp.golem import lock_built_digest
 from golemcpp.golem import lockfile
 from golemcpp.golem.dependency_arrow import DependencyArrow
+from golemcpp.golem.export_selection import ExportSelection
 from golemcpp.golem.build_resolution import BuildResolution
 from golemcpp.golem.dependency_resolution import RecipeLink
 from golemcpp.golem.lockfile import Lock
@@ -130,8 +131,8 @@ def test_two_arrows_can_point_at_one_entry():
     d = make_entry("d", "^3.0.0")
     lock = Lock(
         dependencies=(
-            DependencyArrow(id=d.id, targets=("tools",)),
-            DependencyArrow(id=d.id, targets=("samples",)),
+            DependencyArrow(id=d.id, selection=ExportSelection(targets=("tools",))),
+            DependencyArrow(id=d.id, selection=ExportSelection(targets=("samples",))),
         )
     )
     lock.add(d)
@@ -147,12 +148,14 @@ def test_the_arrows_pointing_at_an_entry_are_listed_once_each():
     d = make_entry("d", "^3.0.0")
     c = replace(
         make_entry("c", "~2.1"),
-        dependencies=(DependencyArrow(id=d.id, targets=("tools",)),),
+        dependencies=(
+            DependencyArrow(id=d.id, selection=ExportSelection(targets=("tools",))),
+        ),
     )
     lock = Lock(
         dependencies=(
             DependencyArrow(id=c.id),
-            DependencyArrow(id=d.id, targets=("tools",)),
+            DependencyArrow(id=d.id, selection=ExportSelection(targets=("tools",))),
             DependencyArrow(id=d.id),
         )
     )
@@ -160,7 +163,7 @@ def test_the_arrows_pointing_at_an_entry_are_listed_once_each():
         lock.add(entry)
 
     assert lock.list_arrows_pointing_at(d.id) == [
-        DependencyArrow(id=d.id, targets=("tools",)),
+        DependencyArrow(id=d.id, selection=ExportSelection(targets=("tools",))),
         DependencyArrow(id=d.id),
     ]
     assert lock.list_arrows_pointing_at(c.id) == [DependencyArrow(id=c.id)]
@@ -171,7 +174,11 @@ def test_the_imports_and_targets_of_an_arrow_are_not_in_the_entry_digest():
     plain = replace(asking, dependencies=arrows("7f03b2d1"))
     asking = replace(
         asking,
-        dependencies=(DependencyArrow(id="7f03b2d1", targets=("tools",)),),
+        dependencies=(
+            DependencyArrow(
+                id="7f03b2d1", selection=ExportSelection(targets=("tools",))
+            ),
+        ),
     )
 
     assert lock_built_digest.digest_record(
@@ -195,9 +202,9 @@ def conditioned_on(entry, *names):
     return replace(entry, resolved=replace(entry.resolved, conditioned_on=names))
 
 
-def test_a_subtree_lock_answers_for_what_its_entry_was_asked():
+def test_a_subtree_lock_holds_what_its_entry_was_asked():
     # The build is asked static and the entry asked shared, therefore the lock
-    # written under that dependency answers for shared, and for no field its own
+    # written under that dependency holds shared, and holds no field its own
     # conditions never named.
     lock, b, *_ = make_chain()
     lock.add(conditioned_on(b, "osystem", "link"))
