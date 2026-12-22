@@ -2045,6 +2045,26 @@ def test_the_selections_of_every_consumer_are_written_under_the_project(tmp_path
     assert export_selection_record.ExportSelectionRecord.read(path) == dep.selections
 
 
+def test_no_module_index_is_promised_where_the_build_wrote_none(tmp_path):
+    # Waf writes one from the modmap task of a target holding module interfaces
+    # and deletes it where there is none, so a target declaring no module would
+    # promise a file a consumer then waits for on every pass.
+    context = Context.__new__(Context)
+
+    assert context.find_module_index_artifacts(str(tmp_path / "bin" / "demo")) == []
+
+
+def test_the_module_index_a_build_wrote_is_promised(tmp_path):
+    context = Context.__new__(Context)
+    (tmp_path / "bin").mkdir()
+    written = tmp_path / "bin" / "demo.modules.json"
+    written.write_text("{}", encoding="utf-8")
+
+    assert context.find_module_index_artifacts(str(tmp_path / "bin" / "demo")) == [
+        str(written)
+    ]
+
+
 def make_build_arguments(*, name, targets):
     """Assembled waf arguments for a definition declaring targets."""
     return SimpleNamespace(

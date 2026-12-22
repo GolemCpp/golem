@@ -2870,19 +2870,21 @@ class Context:
     def make_module_index_path(self, path, decorated_target):
         return os.path.join(path, decorated_target + ".modules.json")
 
-    def make_module_index_artifact_from_context(self, config, decorated_target):
+    def find_module_index_artifacts(self, decorated_target):
+        """
+        Find the module index of a target, empty where the build wrote none.
 
-        decorated_target_path = os.path.dirname(decorated_target)
-        decorated_target_base = os.path.basename(decorated_target)
-
-        artifacts = []
-
+        Waf writes a module index from the modmap task of a target holding module
+        interfaces, and deletes it where there is none (see `clean_up_module_index`).
+        """
         module_index = self.make_module_index_path(
-            decorated_target_path, decorated_target_base
+            os.path.dirname(decorated_target), os.path.basename(decorated_target)
         )
-        artifacts.append(module_index)
 
-        return artifacts
+        if not os.path.exists(module_index):
+            return []
+
+        return [module_index]
 
     @staticmethod
     def default_artifacts_generator(decorated_target, config, context):
@@ -6085,9 +6087,7 @@ class Context:
                     )
                 )
 
-            module_index_artifacts = self.make_module_index_artifact_from_context(
-                export_target_config, decorated_target
-            )
+            module_index_artifacts = self.find_module_index_artifacts(decorated_target)
 
             for artifact in module_index_artifacts:
                 export_target_config.artifacts.append(
