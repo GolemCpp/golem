@@ -4255,11 +4255,15 @@ class Context:
 
     def run_build_script(self, callback, config=None):
         """
-        A script the project declared for one of its definitions.
+        Run a script the project declared for one of its definitions.
 
         The definition being built is recorded for the duration so that the script can
         query it through the context.
         """
+        # Output directories have to exist:
+        # - artifacts are copied into `make_out_path()`
+        helpers.make_directory(self.make_out_path())
+
         self.script_building_config = config
         try:
             with network.allowed():

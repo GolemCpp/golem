@@ -1621,16 +1621,46 @@ def test_a_dependency_source_prefers_the_commit_whole():
     )
 
 
-def test_a_build_script_may_reach_a_remote():
+def test_a_build_script_may_reach_a_remote(tmp_path):
     # What a project runs for itself is not golem fetching a resource, so a
     # script may use git the way it likes even during a build.
     context = Context.__new__(Context)
+    context.make_out_path = lambda: str(tmp_path / "bin")
     observed = []
 
     context.run_build_script(lambda ctx: observed.append((ctx, network.is_allowed())))
 
     assert observed == [(context, True)]
     assert network.is_allowed() is False
+
+
+def test_a_build_script_copies_its_artifacts_into_the_out_directory(tmp_path):
+    out_path = tmp_path / "bin"
+    artifact = tmp_path / "libz.a"
+    artifact.write_text("library", encoding="utf-8")
+
+    context = Context.__new__(Context)
+    context.make_out_path = lambda: str(out_path)
+
+    context.run_build_script(
+        lambda ctx: helpers.copy_file(str(artifact), ctx.make_out_path())
+    )
+
+    assert (out_path / "libz.a").read_text(encoding="utf-8") == "library"
+
+
+def test_a_build_script_keeps_what_the_out_directory_contains(tmp_path):
+    # A project can declare several scripts, and they share the directory.
+    out_path = tmp_path / "bin"
+    out_path.mkdir()
+    (out_path / "libfirst.a").write_text("first", encoding="utf-8")
+
+    context = Context.__new__(Context)
+    context.make_out_path = lambda: str(out_path)
+
+    context.run_build_script(lambda ctx: None)
+
+    assert (out_path / "libfirst.a").read_text(encoding="utf-8") == "first"
 
 
 # --- Which Visual Studio toolchain waf reaches for first -----------------
