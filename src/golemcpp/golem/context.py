@@ -73,6 +73,7 @@ from golemcpp.golem.source_id import SourceId
 from golemcpp.golem.template import Template
 from golemcpp.golem.definition import ExportedConfiguration
 from golemcpp.golem.export_manifest import ExportManifest
+from golemcpp.golem.version import Semver
 from golemcpp.golem.version import Version
 from golemcpp.golem import qt_discovery
 from golemcpp.golem import cppfront_tool
@@ -1460,7 +1461,7 @@ class Context:
 
     def get_build_runtime_version_semver(self):
         version = self.get_build_runtime_version()
-        return Version.parse_semver(version)[0]
+        return str(Version.parse_semver(version) or Semver())
 
     @staticmethod
     def options(context):

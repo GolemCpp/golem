@@ -1,9 +1,48 @@
 import sys
 import re
 import subprocess
+from dataclasses import dataclass, replace
 
 from golemcpp.golem import helpers
 from golemcpp.golem.resolved_version import ResolvedVersion
+
+
+@dataclass(frozen=True)
+class Semver:
+    """
+    Simple semantic version structure.
+    """
+
+    major: int = 0
+    minor: int = 0
+    patch: int = 0
+    prerelease: str = ""
+    buildmetadata: str = ""
+
+    @classmethod
+    def from_match(cls, match):
+        """
+        Make a semver from a regex matched version.
+        """
+        return cls(
+            major=int(match.group("major") or 0),
+            minor=int(match.group("minor") or 0),
+            patch=int(match.group("patch") or 0),
+            prerelease=match.group("prerelease") or "",
+            buildmetadata=match.group("buildmetadata") or "",
+        )
+
+    @property
+    def short(self):
+        return "{}.{}.{}".format(self.major, self.minor, self.patch)
+
+    def __str__(self):
+        version = self.short
+        if self.prerelease:
+            version += "-" + self.prerelease
+        if self.buildmetadata:
+            version += "+" + self.buildmetadata
+        return version
 
 
 class Version:
@@ -64,66 +103,18 @@ class Version:
         if self.semver[0] == "v":
             self.semver = self.semver[1:]
 
-        pair = Version.parse_semver(self.semver)
+        semver = Version.parse_semver(self.semver) or Semver()
 
-        if not pair:
-            self.semver = "0.0.0"
-            version, matches = Version.parse_semver(self.semver)
-        else:
-            version = pair[0]
-            matches = pair[1]
+        if not semver.buildmetadata and self.build_number:
+            semver = replace(semver, buildmetadata=str(self.build_number))
 
-        self.semver = version
-
-        self.major = int(matches.group("major"))
-        self.minor = int(matches.group("minor"))
-        self.patch = int(matches.group("patch"))
-        self.prerelease = (
-            matches.group("prerelease") if matches.group("prerelease") else ""
-        )
-        self.buildmetadata = (
-            matches.group("buildmetadata") if matches.group("buildmetadata") else ""
-        )
-        self.semver_short = (
-            str(self.major) + "." + str(self.minor) + "." + str(self.patch)
-        )
-
-        if not self.buildmetadata and self.build_number:
-            self.buildmetadata = str(self.build_number)
-
-        self.semver = Version.make_semver(
-            major=self.major,
-            minor=self.minor,
-            patch=self.patch,
-            prerelease=self.prerelease,
-            buildmetadata=self.buildmetadata,
-        )
-
-    def to_semver_string(self):
-        return Version.make_semver(
-            major=self.major,
-            minor=self.minor,
-            patch=self.patch,
-            prerelease=self.prerelease,
-            buildmetadata=self.buildmetadata,
-        )
-
-    @staticmethod
-    def make_semver(major, minor, patch, prerelease, buildmetadata):
-        if major is None:
-            major = 0
-        if minor is None:
-            minor = 0
-        if patch is None:
-            patch = 0
-        new_version = str(major)
-        new_version += "." + str(minor)
-        new_version += "." + str(patch)
-        if prerelease:
-            new_version += "-" + prerelease
-        if buildmetadata:
-            new_version += "+" + buildmetadata
-        return new_version
+        self.major = semver.major
+        self.minor = semver.minor
+        self.patch = semver.patch
+        self.prerelease = semver.prerelease
+        self.buildmetadata = semver.buildmetadata
+        self.semver_short = semver.short
+        self.semver = str(semver)
 
     @staticmethod
     def parse_git_hash(version):
@@ -136,37 +127,26 @@ class Version:
 
     @staticmethod
     def parse_semver(version):
+        """
+        Parse a version into a `Semver`, or return None when it holds no number.
+        """
         semver_regex = r"^(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)(?:-(?P<prerelease>(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+(?P<buildmetadata>[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
         matches = re.search(semver_regex, version)
         if matches:
-            return (version, matches)
+            return Semver.from_match(matches)
 
         # Allow alternative separators,
         # but force having Major, Minor and Patch defined
         semver_regex_like = r"(?P<major>0|[1-9]\d*)[\._](?P<minor>0|[1-9]\d*)[\._](?P<patch>0|[1-9]\d*)(?:[-\._](?P<prerelease>(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:[\._](?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+(?P<buildmetadata>[0-9a-zA-Z-]+(?:[\._][0-9a-zA-Z-]+)*))?"
         matches = re.search(semver_regex_like, version)
         if matches:
-            new_version = Version.make_semver(
-                major=matches.group("major"),
-                minor=matches.group("minor"),
-                patch=matches.group("patch"),
-                prerelease=matches.group("prerelease"),
-                buildmetadata=matches.group("buildmetadata"),
-            )
-            return (new_version, matches)
+            return Semver.from_match(matches)
 
         # Allow alternative separators
         semver_regex_like = r"(?P<major>0|[1-9]\d*)(?:[\._](?P<minor>0|[1-9]\d*))?(?:[\._](?P<patch>0|[1-9]\d*))?(?:[-\._](?P<prerelease>(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:[\._](?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+(?P<buildmetadata>[0-9a-zA-Z-]+(?:[\._][0-9a-zA-Z-]+)*))?"
         matches = re.search(semver_regex_like, version)
         if matches:
-            new_version = Version.make_semver(
-                major=matches.group("major"),
-                minor=matches.group("minor"),
-                patch=matches.group("patch"),
-                prerelease=matches.group("prerelease"),
-                buildmetadata=matches.group("buildmetadata"),
-            )
-            return (new_version, matches)
+            return Semver.from_match(matches)
 
         return None
 

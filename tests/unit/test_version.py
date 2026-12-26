@@ -3,6 +3,7 @@ import subprocess
 import pytest
 
 from golemcpp.golem import helpers
+from golemcpp.golem.version import Semver
 from golemcpp.golem.version import Version
 
 
@@ -39,6 +40,26 @@ def test_version_reads_the_tag_and_the_commit_of_a_repository(tagged_repository)
     assert version.githash == commit
     assert version.gitmessage == "Release"
     assert version.gitbranch == "main"
+
+
+@pytest.mark.parametrize(
+    "tag, semver",
+    [
+        ("v1", "1.0.0"),
+        ("v1.4", "1.4.0"),
+        ("n7.1", "7.1.0"),
+        ("v1.4-rc1", "1.4.0-rc1"),
+    ],
+)
+def test_version_uses_zero_when_the_tag_has_no_minor_or_patch(tmp_path, tag, semver):
+    run_git("init", "--quiet", cwd=tmp_path)
+    run_git("commit", "--quiet", "--allow-empty", "-m", "Release", cwd=tmp_path)
+    run_git("tag", tag, cwd=tmp_path)
+
+    version = Version(working_dir=str(tmp_path))
+
+    assert version.semver == semver
+    assert version.gitshort == tag
 
 
 def test_version_uses_defaults_outside_a_repository(tmp_path):
@@ -91,24 +112,26 @@ def test_parse_git_hash_rejects_non_hash_values():
 
 
 def test_parse_semver_accepts_standard_semver():
-    parsed = Version.parse_semver("1.2.3-beta+build.5")
+    semver = Version.parse_semver("1.2.3-beta+build.5")
 
-    assert parsed is not None
-    assert parsed[0] == "1.2.3-beta+build.5"
+    assert semver == Semver(1, 2, 3, prerelease="beta", buildmetadata="build.5")
+    assert semver.short == "1.2.3"
+    assert str(semver) == "1.2.3-beta+build.5"
 
 
 def test_parse_semver_normalizes_alternative_separators():
-    parsed = Version.parse_semver("1_2_3-rc_1+build.5")
+    semver = Version.parse_semver("1_2_3-rc_1+build.5")
 
-    assert parsed is not None
-    assert parsed[0] == "1.2.3-rc_1+build.5"
+    assert str(semver) == "1.2.3-rc_1+build.5"
 
 
 def test_parse_semver_fills_missing_minor_and_patch_with_zeroes():
-    parsed = Version.parse_semver("7")
+    assert Version.parse_semver("7") == Semver(7, 0, 0)
+    assert Version.parse_semver("7.1") == Semver(7, 1, 0)
 
-    assert parsed is not None
-    assert parsed[0] == "7.0.0"
+
+def test_parse_semver_rejects_a_version_without_a_number():
+    assert Version.parse_semver("nightly") is None
 
 
 def test_force_version_updates_semver_fields_and_build_metadata():
