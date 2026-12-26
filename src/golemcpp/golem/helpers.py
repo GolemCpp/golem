@@ -430,6 +430,11 @@ def run_git(params, cwd, quiet=False, **kwargs):
     )
 
 
+# Errors that `read_git` raises when: git is missing, the command failed, or the
+# directory is no repository.
+GIT_READ_ERRORS = (OSError, subprocess.CalledProcessError, RuntimeError)
+
+
 def read_git(params, cwd, **kwargs):
     """
     Runs a git command and hands back what it printed. Raises if it fails, so

@@ -2,6 +2,7 @@ import sys
 import re
 import subprocess
 
+from golemcpp.golem import helpers
 from golemcpp.golem.resolved_version import ResolvedVersion
 
 
@@ -181,7 +182,7 @@ class Version:
                 stderr=subprocess.DEVNULL,
             )
             version_string = version_string.splitlines()[0]
-        except:
+        except helpers.GIT_READ_ERRORS:
             version_string = default
 
         return version_string
@@ -198,7 +199,7 @@ class Version:
                 stderr=subprocess.DEVNULL,
             )
             version_string = version_string.splitlines()[0]
-        except:
+        except helpers.GIT_READ_ERRORS:
             version_string = default
 
         return version_string
@@ -212,7 +213,7 @@ class Version:
                 ["rev-parse", "HEAD"], cwd=working_dir, stderr=subprocess.DEVNULL
             )
             version_string = version_string.splitlines()[0]
-        except:
+        except helpers.GIT_READ_ERRORS:
             version_string = ""
 
         return version_string
@@ -232,7 +233,7 @@ class Version:
                 stderr=subprocess.DEVNULL,
             )
             message = message.strip()
-        except:
+        except helpers.GIT_READ_ERRORS:
             message = ""
 
         return message
@@ -249,7 +250,7 @@ class Version:
                 stderr=subprocess.DEVNULL,
             )
             branch = branch.strip()
-        except:
+        except helpers.GIT_READ_ERRORS:
             branch = default
 
         return branch
