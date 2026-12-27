@@ -71,17 +71,23 @@ class Version:
         self.build_number = build_number
         self.update_semver()
 
-    def force_version(self, version):
-        self.gitlong = version
-        self.gitshort = version
+    def use_reference_hint(self, hint):
+        """
+        Use the hint as the version when none was found.
+        """
+        if not hint or self.gitshort != "0.0.0":
+            return
+
+        self.gitlong = hint
+        self.gitshort = hint
         self.update_semver()
 
-    def to_resolved_version(self, force_reference=""):
+    def to_resolved_version(self, reference_hint=""):
         """
-        This project's own version as the pair every resolved resource carries.
+        Make the resolved version of this project, preferring the hint if provided.
         """
         return ResolvedVersion(
-            reference=force_reference or self.gitlong, revision=self.githash
+            reference=reference_hint or self.gitlong, revision=self.githash
         )
 
     def update_semver(self):

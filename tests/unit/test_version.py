@@ -134,10 +134,29 @@ def test_parse_semver_rejects_a_version_without_a_number():
     assert Version.parse_semver("nightly") is None
 
 
-def test_force_version_updates_semver_fields_and_build_metadata():
+def test_use_reference_hint_keeps_the_version_found_in_the_repository(
+    tagged_repository,
+):
+    version = Version(working_dir=str(tagged_repository))
+
+    version.use_reference_hint("main")
+
+    assert version.gitshort == "v1.3.2"
+    assert version.semver == "1.3.2"
+
+
+def test_use_reference_hint_ignores_an_empty_hint():
+    version = Version()
+
+    version.use_reference_hint("")
+
+    assert version.semver == "0.0.0"
+
+
+def test_use_reference_hint_updates_semver_fields_and_build_metadata():
     version = Version(build_number=42)
 
-    version.force_version("v1.2.3-rc.1")
+    version.use_reference_hint("v1.2.3-rc.1")
 
     assert version.semver == "1.2.3-rc.1+42"
     assert version.semver_short == "1.2.3"

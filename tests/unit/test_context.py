@@ -56,6 +56,7 @@ from golemcpp.golem.locator import Locator, generate_id
 from golemcpp.golem.source import Source
 from golemcpp.golem.resource_manager import make_revision_part
 from golemcpp.golem.dependency_manager import DependencyManager
+from golemcpp.golem.version import Version
 from golemcpp.golem.resource_manifest import ResourceKind
 from golemcpp.golem.resource_manifest import ResourceManifest
 from waflib.ConfigSet import ConfigSet
@@ -92,7 +93,6 @@ def make_configure_context(project_qt=True, project_qtdir=""):
     context.context = SimpleNamespace(
         options=SimpleNamespace(
             qtdir="",
-            force_version=None,
             runtime_link="shared",
             runtime_variant=None,
             variant="debug",
@@ -117,7 +117,7 @@ def make_configure_context(project_qt=True, project_qtdir=""):
         load=lambda _: None,
         msg=lambda label, value: None,
     )
-    context.version = SimpleNamespace(force_version=lambda _: None)
+    context.version = SimpleNamespace(use_reference_hint=lambda _: None)
     context.make_cache_configuration = lambda: None
     context.load_recipe = lambda: None
     context.get_tasks_and_targets_to_process = lambda: []
@@ -777,6 +777,7 @@ def make_build_target_context(*, variant="release", no_defaults=False):
     context.list_template = lambda source: []
     context.get_project_dir = lambda: "/tmp/project"
     context.get_build_number = lambda default=None: 0
+    context.version = SimpleNamespace(semver_short="1.2.3")
     context.osname = lambda: "windows"
     context.get_arch = lambda: "x64"
     context.compiler_name = lambda: "msvc"
@@ -817,12 +818,6 @@ def make_static_library_build_target_context(*, variant="release", no_defaults=F
 def test_gather_build_arguments_applies_default_flags_per_target(monkeypatch):
     context, task, config = make_build_target_context(no_defaults=False)
 
-    monkeypatch.setattr(
-        golem_context,
-        "Version",
-        lambda working_dir, build_number: SimpleNamespace(semver_short="1.2.3"),
-    )
-
     build_arguments = context.gather_build_arguments(
         task=task, targets_to_process=["demo"], config=config
     )
@@ -842,12 +837,6 @@ def test_gather_build_arguments_skips_default_flags_when_no_defaults_is_enabled(
 ):
     context, task, config = make_build_target_context(no_defaults=True)
 
-    monkeypatch.setattr(
-        golem_context,
-        "Version",
-        lambda working_dir, build_number: SimpleNamespace(semver_short="1.2.3"),
-    )
-
     build_arguments = context.gather_build_arguments(
         task=task, targets_to_process=["demo"], config=config
     )
@@ -865,12 +854,6 @@ def test_gather_build_arguments_skips_default_flags_when_no_defaults_is_enabled(
 def test_gather_build_arguments_applies_default_arflags_per_target(monkeypatch):
     context, task, config = make_static_library_build_target_context(no_defaults=False)
 
-    monkeypatch.setattr(
-        golem_context,
-        "Version",
-        lambda working_dir, build_number: SimpleNamespace(semver_short="1.2.3"),
-    )
-
     build_arguments = context.gather_build_arguments(
         task=task, targets_to_process=["demo"], config=config
     )
@@ -882,12 +865,6 @@ def test_gather_build_arguments_applies_default_arflags_per_target(monkeypatch):
 def test_gather_build_arguments_merges_config_arflags(monkeypatch):
     context, task, config = make_static_library_build_target_context(no_defaults=False)
     config.arflags = ["/custom-arflag"]
-
-    monkeypatch.setattr(
-        golem_context,
-        "Version",
-        lambda working_dir, build_number: SimpleNamespace(semver_short="1.2.3"),
-    )
 
     build_arguments = context.gather_build_arguments(
         task=task, targets_to_process=["demo"], config=config
@@ -903,12 +880,6 @@ def test_gather_build_arguments_skips_default_arflags_when_no_defaults_is_enable
 ):
     context, task, config = make_static_library_build_target_context(no_defaults=True)
     config.arflags = ["/custom-arflag"]
-
-    monkeypatch.setattr(
-        golem_context,
-        "Version",
-        lambda working_dir, build_number: SimpleNamespace(semver_short="1.2.3"),
-    )
 
     build_arguments = context.gather_build_arguments(
         task=task, targets_to_process=["demo"], config=config
@@ -1013,6 +984,8 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
     assert "--runtime-link=shared" in calls[0]
     assert "--runtime-variant=release" in calls[0]
     assert "--runtime=shared" not in calls[0]
+    # Every dependency gets it, whether shallow or not.
+    assert "--resolved-reference=1.0.0" in calls[0]
     # A resolve stands in a scratch of the root's, named by the ask's id, reads
     # the lock as the walk has it so far, and exports nothing: --export is a
     # switch for the build, carried along with the options configure persists.
@@ -1619,6 +1592,34 @@ def test_a_dependency_source_prefers_the_commit_whole():
     assert DependencyManager.cache_key_for(dep).endswith(
         safe_part.VERSION_SEPARATOR + make_revision_part("1234567890abcdef")
     )
+
+
+def test_create_artifact_records_the_resolved_reference_hint():
+    context = Context.__new__(Context)
+    context.context = SimpleNamespace(
+        options=SimpleNamespace(resolved_reference="v1.3.2")
+    )
+    context.load_git_remote_origin_url = lambda: "https://host/zlib.git"
+    context.version = Version()
+    context.version.gitlong = "v1.3.2-4-gda607da-d"
+    context.version.githash = "da607da"
+
+    artifact = context.create_artifact(path="libz.a", location="", type="library")
+
+    assert artifact.resolved == ResolvedVersion(reference="v1.3.2", revision="da607da")
+
+
+def test_create_artifact_records_the_git_description_without_a_hint():
+    context = Context.__new__(Context)
+    context.context = SimpleNamespace(options=SimpleNamespace())
+    context.load_git_remote_origin_url = lambda: "https://host/zlib.git"
+    context.version = Version()
+    context.version.gitlong = "v1.3.2-4-gda607da-d"
+    context.version.githash = "da607da"
+
+    artifact = context.create_artifact(path="libz.a", location="", type="library")
+
+    assert artifact.resolved.reference == "v1.3.2-4-gda607da-d"
 
 
 def test_a_build_script_may_reach_a_remote(tmp_path):
