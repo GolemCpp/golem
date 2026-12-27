@@ -73,6 +73,7 @@ from golemcpp.golem.source_id import SourceId
 from golemcpp.golem.template import Template
 from golemcpp.golem.definition import ExportedConfiguration
 from golemcpp.golem.export_manifest import ExportManifest
+from golemcpp.golem.version import Semver
 from golemcpp.golem.version import Version
 from golemcpp.golem import qt_discovery
 from golemcpp.golem import cppfront_tool
@@ -1460,7 +1461,7 @@ class Context:
 
     def get_build_runtime_version_semver(self):
         version = self.get_build_runtime_version()
-        return Version.parse_semver(version)[0]
+        return str(Version.parse_semver(version) or Semver())
 
     @staticmethod
     def options(context):
@@ -1634,7 +1635,10 @@ class Context:
         )
 
         context.add_option(
-            "--force-version", action="store", default="", help="Force version"
+            "--resolved-reference",
+            action="store",
+            default="",
+            help="Hint at the resolved reference of this project",
         )
 
         context.add_option(
@@ -2036,8 +2040,7 @@ class Context:
         else:
             self.load_resolved_dependencies()
 
-        if self.context.options.force_version:
-            self.version.force_version(self.context.options.force_version)
+        self.version.use_reference_hint(self.get_resolved_reference())
 
         manager = get_dependency_manager(self.cache_configuration)
         for dependency in self.project.deps:
@@ -2687,10 +2690,12 @@ class Context:
                 "--no-msvc-lazy={}".format(self.context.options.no_msvc_lazy)
             ]
 
-        if dep.shallow:
-            configure_options += [
-                '--force-version="{}"'.format(dep.resolved.version.reference)
-            ]
+        # Child dependencies cannot always rely on Git to know what the reference is:
+        # - a shallow clone has no tag
+        # - a build script can leave the source dirty
+        configure_options.append(
+            "--resolved-reference={}".format(dep.resolved.version.reference)
+        )
 
         command_options = path_options + []
 
@@ -3345,9 +3350,7 @@ class Context:
 
         version_short = None
         version_source = []
-        version = Version(
-            working_dir=self.get_project_dir(), build_number=self.get_build_number()
-        )
+        version = self.version
         version_short = version.semver_short
         templates_to_process = []
         if task.version_template is not None:
@@ -4255,11 +4258,15 @@ class Context:
 
     def run_build_script(self, callback, config=None):
         """
-        A script the project declared for one of its definitions.
+        Run a script the project declared for one of its definitions.
 
         The definition being built is recorded for the duration so that the script can
         query it through the context.
         """
+        # Output directories have to exist:
+        # - artifacts are copied into `make_out_path()`
+        helpers.make_directory(self.make_out_path())
+
         self.script_building_config = config
         try:
             with network.allowed():
@@ -5329,8 +5336,7 @@ class Context:
             self.context.load(features_to_load)
         self.save_options()
 
-        if self.context.options.force_version:
-            self.version.force_version(self.context.options.force_version)
+        self.version.use_reference_hint(self.get_resolved_reference())
 
     def make_build_profile(self, dep=None):
         """
@@ -6152,6 +6158,10 @@ class Context:
 
         self.recursively_apply_to_deps(config, callback)
 
+    def get_resolved_reference(self):
+        """Get the resolved reference handed as a hint, if any."""
+        return getattr(self.context.options, "resolved_reference", "")
+
     def create_artifact(
         self, path, location, type, scope=None, target=None, decorated_target=None
     ):
@@ -6166,7 +6176,7 @@ class Context:
             target=target,
             decorated_target=decorated_target,
             resolved=self.version.to_resolved_version(
-                force_reference=self.context.options.force_version
+                reference_hint=self.get_resolved_reference()
             ),
         )
 

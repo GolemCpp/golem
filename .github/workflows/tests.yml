@@ -41,9 +41,11 @@ jobs:
             os: ubuntu-24.04
           - name: windows-x64
             os: windows-2025
-          # macos-26 is the arm64 image; x64 macOS is a separate one.
-          - name: macos-arm64
-            os: macos-26
+          # GitHub doesn't have enough macOS machines right now:
+          # https://github.com/orgs/community/discussions/211885
+          # Enable the leg back once they got their machines.
+          #- name: macos-arm64
+          #  os: macos-26
           - name: macos-x64
             os: macos-26-intel
     runs-on: ${{ matrix.os }}
@@ -55,7 +57,7 @@ jobs:
           submodules: true
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.x'
+          python-version: "3.x"
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
@@ -91,7 +93,7 @@ jobs:
           submodules: true
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.x'
+          python-version: "3.x"
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
@@ -127,7 +129,7 @@ jobs:
           # else exercises that with an aarch64 host doing the indexing.
           - name: windows-arm64
             os: windows-11-arm
-          # The only leg asking for an architecture the runner is not. 
+          # The only leg asking for an architecture the runner is not.
           # E.g. `amd64_arm64`
           - name: windows-x64-cross-arm64
             os: windows-2025
@@ -147,7 +149,7 @@ jobs:
           submodules: true
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.x'
+          python-version: "3.x"
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
@@ -169,8 +171,11 @@ jobs:
             os: ubuntu-26.04
           - name: windows-x64
             os: windows-2025
-          - name: macos-arm64
-            os: macos-26
+          # GitHub doesn't have enough macOS machines right now:
+          # https://github.com/orgs/community/discussions/211885
+          # Enable the leg back once they got their machines.
+          #- name: macos-arm64
+          #  os: macos-26
           - name: macos-x64
             os: macos-26-intel
           - name: windows-x86
@@ -194,7 +199,7 @@ jobs:
           submodules: true
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.x'
+          python-version: "3.x"
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
@@ -291,7 +296,7 @@ jobs:
           submodules: true
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.x'
+          python-version: "3.x"
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip

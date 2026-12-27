@@ -82,7 +82,7 @@ markers = [
 line-length = 88
 
 [tool.ruff.lint]
-# Width only for now.
+# Width (E501) and undefined names (F821) only for now.
 # To progressively fix the code by only checking what changes:
 # ruff check --force-exclude $(git diff --name-only origin/develop... -- '*.py')
-select = ["E501"]
+select = ["E501", "F821"]
