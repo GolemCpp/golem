@@ -12,9 +12,9 @@ python generate.py
 
 They are written in `generated/`, which Git ignores. Run the script again after changing anything here, it generates them from scratch.
 
-| repository         | what it does              | versions                                                             | used by                       |
-| ------------------ | ------------------------- | -------------------------------------------------------------------- | ----------------------------- |
-| [numbers](numbers) | converts a number to text | `1.0.0` writes only the digits, `1.1.0` also separates the thousands | [metrics](../sources/metrics) |
+| repository         | what it does              | versions                                                             | used by                                             |
+| ------------------ | ------------------------- | -------------------------------------------------------------------- | --------------------------------------------------- |
+| [numbers](numbers) | converts a number to text | `1.0.0` writes only the digits, `1.1.0` also separates the thousands | [metrics](../sources/metrics), [../cache](../cache) |
 
 ## Why generate repositories?
 

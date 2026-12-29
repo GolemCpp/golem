@@ -844,22 +844,34 @@ def test_minimal_example_builds_and_runs(example_tmp_path, project_variant):
     assert "FOO!" in result.stdout
 
 
+def rewrite_project_file(project_dir, *replacements):
+    """Replace parts of an example's project file, each found exactly once."""
+    project_file = project_dir / "golemfile.py"
+    text = project_file.read_text(encoding="utf-8")
+    for written, replacement in replacements:
+        assert text.count(written) == 1
+        text = text.replace(written, replacement)
+    project_file.write_text(text, encoding="utf-8")
+
+
+DEPENDENCIES_EXAMPLE_REMOTES = (
+    "https://github.com/nlohmann/json.git",
+    "https://github.com/microsoft/GSL.git",
+)
+
+
 def test_a_dependency_is_named_by_the_recipe_saying_where_it_is(example_tmp_path):
     require_cxx_compiler()
-    require_git_remote_access("https://github.com/nlohmann/json.git")
+    require_git_remote_access(*DEPENDENCIES_EXAMPLE_REMOTES)
 
     project_dir = copy_example_project("dependencies", example_tmp_path)
     cache_dir = example_tmp_path / "cache"
 
     # The same dependency, written as the name the cookbook holds it under.
     # `@json` is one rung: only what the recipe declares says where json is.
-    (project_dir / "golemfile.py").write_text(
-        "def configure(project):\n"
-        "    project.dependency(name='json', location='@json',\n"
-        "                       version='^3.0.0', shallow=True)\n"
-        "    project.program(name='hello-dependencies', source=['src'],\n"
-        "                    deps=['json'])\n",
-        encoding="utf-8",
+    rewrite_project_file(
+        project_dir,
+        ('repository="https://github.com/nlohmann/json.git"', 'location="@json"'),
     )
 
     run_golem(project_dir, cache_dir, "configure", "--variant=debug")
@@ -890,7 +902,7 @@ def test_a_dependency_is_labelled_by_the_consumer_and_built_by_its_import(
     example_tmp_path,
 ):
     require_cxx_compiler()
-    require_git_remote_access("https://github.com/nlohmann/json.git")
+    require_git_remote_access(*DEPENDENCIES_EXAMPLE_REMOTES)
 
     project_dir = copy_example_project("dependencies", example_tmp_path)
     cache_dir = example_tmp_path / "cache"
@@ -898,14 +910,10 @@ def test_a_dependency_is_labelled_by_the_consumer_and_built_by_its_import(
     # `name` is the consumer's own label, used in `deps=`, and json has never
     # heard of it. The import is the only one spelled in json's vocabulary, so
     # it is what the sub-invocation is asked to build.
-    (project_dir / "golemfile.py").write_text(
-        "def configure(project):\n"
-        "    project.dependency(name='blob', imports='json',\n"
-        "                       repository='https://github.com/nlohmann/json.git',\n"
-        "                       version='^3.0.0', shallow=True)\n"
-        "    project.program(name='hello-dependencies', source=['src'],\n"
-        "                    deps=['blob'])\n",
-        encoding="utf-8",
+    rewrite_project_file(
+        project_dir,
+        ('name="json"', 'name="blob", imports="json"'),
+        ('deps=["json", "gsl"]', 'deps=["blob", "gsl"]'),
     )
 
     run_golem(project_dir, cache_dir, "configure", "--variant=debug")
@@ -929,7 +937,7 @@ def test_a_dependency_is_labelled_by_the_consumer_and_built_by_its_import(
 
 def test_dependencies_example_honors_overrides_configuration(example_tmp_path):
     require_cxx_compiler()
-    require_git_remote_access("https://github.com/nlohmann/json.git")
+    require_git_remote_access(*DEPENDENCIES_EXAMPLE_REMOTES)
 
     project_dir = copy_example_project("dependencies", example_tmp_path)
     cache_dir = example_tmp_path / "cache"
@@ -962,10 +970,6 @@ def test_dependencies_example_honors_overrides_configuration(example_tmp_path):
 
 def test_cache_example_respects_custom_cache_directories(example_tmp_path):
     require_cxx_compiler()
-    require_git_remote_access(
-        "https://github.com/nlohmann/json.git",
-        "https://github.com/microsoft/GSL.git",
-    )
 
     project_dir = copy_example_project("cache", example_tmp_path)
     cache_dir = example_tmp_path / "cache"
@@ -979,7 +983,7 @@ def test_cache_example_respects_custom_cache_directories(example_tmp_path):
         # hold for the checkout and for the copy this test runs in. Its trailing
         # directory name is the part that is the same in both.
         "--additional-cache-directory=cache-cookbook=.*cookbook$",
-        "--additional-cache-directory=cache-json=.*nlohmann.*",
+        "--additional-cache-directory=cache-numbers=.*numbers$",
         "--variant=release",
     )
     run_golem(project_dir, cache_dir, "resolve")
@@ -989,7 +993,7 @@ def test_cache_example_respects_custom_cache_directories(example_tmp_path):
     # Non-empty, not merely present: the example gitignores these rather than
     # not having them, so an existence check passes on a machine that has run it
     # in place whether or not this run wrote anything.
-    for bucket in ("cache-default", "cache-json", "cache-cookbook"):
+    for bucket in ("cache-default", "cache-numbers", "cache-cookbook"):
         assert any((project_dir / bucket).iterdir()), bucket
 
     binary = program_path(project_dir, "hello-cache")
@@ -998,7 +1002,7 @@ def test_cache_example_respects_custom_cache_directories(example_tmp_path):
     result = run_binary(binary, project_dir)
 
     assert result.returncode == 0, result.stderr
-    assert '"x": 1' in result.stdout
+    assert result.stdout.splitlines() == ["HELLO FROM THE CACHE", "1,042"]
 
 
 @pytest.mark.qt

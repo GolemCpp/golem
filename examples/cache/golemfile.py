@@ -1,17 +1,17 @@
 def configure(project):
 
-    project.dependency(
-        name="gsl",
-        repository="https://github.com/microsoft/GSL.git",
-        version="^4.2.0",
-        shallow=True,
-    )
+    project.dependency(name="letters", directory="../sources/letters", link="static")
 
     project.dependency(
-        name="json",
-        repository="https://github.com/nlohmann/json.git",
-        version="^3.0.0",
-        shallow=True,
+        name="numbers",
+        repository="../repositories/generated/numbers",
+        version="^1.0.0",
+        link="static",
     )
 
-    project.program(name="hello-cache", source=["src"], deps=["json", "gsl"])
+    project.program(
+        name="hello-cache",
+        source=["src"],
+        deps=["letters", "numbers"],
+        cxx_standard=17,
+    )

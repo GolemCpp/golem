@@ -8,7 +8,7 @@ To showcase how `overrides.json` work, we suggest you to build this project with
 
 And each time, have a look at `golemfile.lock`, the lock `golem resolve` writes at the root of the project. It holds every dependency of the project, what each one asked and what it resolved to. [../lock](../lock) is the example about that file.
 
-Currently, `overrides.json` is forcing the JSON library to `3.10.0`, while the `golemfile.py` is asking for `^3.0.0`.
+The project uses the JSON library and the GSL. Currently, `overrides.json` is forcing the JSON library to `3.10.0`, while the `golemfile.py` is asking for `^3.0.0`. It says nothing about the GSL, which is resolved to the same version in both cases.
 
 ### Without overrides.json
 

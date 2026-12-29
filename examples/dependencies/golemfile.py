@@ -7,4 +7,11 @@ def configure(project):
         shallow=True,
     )
 
-    project.program(name="hello-dependencies", source=["src"], deps=["json"])
+    project.dependency(
+        name="gsl",
+        repository="https://github.com/microsoft/GSL.git",
+        version="^4.2.0",
+        shallow=True,
+    )
+
+    project.program(name="hello-dependencies", source=["src"], deps=["json", "gsl"])
