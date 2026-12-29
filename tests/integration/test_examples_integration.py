@@ -326,9 +326,10 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
         "directory+../formatter",
         "directory+../clock",
         "directory+../letters",
+        "git+../../repositories/generated/numbers#^1.0.0",
     }
 
-    # Two declared, five resolved: the others come up through what the logger and the
+    # Two declared, six resolved: the others come up through what the logger and the
     # metrics export.
     assert set(arrow_ids(lock["dependencies"])) == {
         asked["directory+../sources/logger"],
@@ -342,7 +343,12 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     logger = entries[asked["directory+../sources/logger"]]
     metrics = entries[asked["directory+../sources/metrics"]]
     assert arrow_ids(logger["dependencies"]) == [formatter]
-    assert arrow_ids(metrics["dependencies"]) == [formatter, clock]
+    numbers = asked["git+../../repositories/generated/numbers#^1.0.0"]
+    assert arrow_ids(metrics["dependencies"]) == [formatter, clock, numbers]
+
+    # The only Git repository, therefore the only one with a version.
+    assert entries[numbers]["resolved"]["version"]["reference"] == "v1.1.0"
+    assert "content" not in entries[numbers]["resolved"]
 
     # The two consumers take different exports out of that one entry, which the
     # arrows carry and the request does not: the logger names an import, the
@@ -384,7 +390,7 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     # two lines counted in order is one build of it serving both consumers.
     assert result.stdout.splitlines() == [
         "[1] HELLO FROM THE LOGGER",
-        "[2] 42 requests",
+        "[2] 1,042 requests",
     ]
 
 
@@ -447,8 +453,16 @@ def test_lock_example_joins_what_each_consumer_resolved(
     result = run_golem(project_dir, cache_dir, "resolve")
 
     # Each dependency is resolved once, whoever asks for it.
-    names = re.findall(r"^Resolving (\w+) \(", result.stdout + result.stderr, re.M)
-    assert sorted(names) == ["clock", "formatter", "letters", "logger", "metrics"]
+    output = result.stdout + result.stderr
+    names = re.findall(r"^Resolving @?(\w+)\S* \(", output, re.M)
+    assert sorted(names) == [
+        "clock",
+        "formatter",
+        "letters",
+        "logger",
+        "metrics",
+        "numbers",
+    ]
 
     (lock,) = read_locks(project_dir)
     resolved = resolved_by_location(lock)
@@ -459,9 +473,12 @@ def test_lock_example_joins_what_each_consumer_resolved(
         "formatter": ["osystem"],
         "clock": None,
         "letters": ["osystem"],
+        "numbers#^1.0.0": None,
     }
-    # Every source is a copied directory, therefore every entry has a content.
-    assert all(found.get("content") for found in resolved.values())
+    # A copied directory has a content, and a Git repository has a version instead.
+    assert [name for name, found in resolved.items() if "content" not in found] == [
+        "numbers#^1.0.0"
+    ]
     assert [name for name, found in resolved.items() if "recipe" in found] == [
         "letters"
     ]
@@ -512,7 +529,8 @@ def test_clock_source_builds_its_test_program_as_a_root_project(example_tmp_path
     project_dir = example_tmp_path / "sources" / "clock"
     cache_dir = example_tmp_path / "cache"
 
-    run_golem(project_dir, cache_dir, "configure", "--variant=debug")
+    # Static, because the clock has no macro to export its symbols on Windows.
+    run_golem(project_dir, cache_dir, "configure", "--variant=debug", "--link=static")
     run_golem(project_dir, cache_dir, "resolve")
     run_golem(project_dir, cache_dir, "dependencies")
     run_golem(project_dir, cache_dir, "build")
@@ -541,6 +559,39 @@ def test_conflict_cycle_example_is_refused_and_leaves_no_lock(example_tmp_path):
     )
     assert re.search(cycle, str(refusal.value))
     assert not (project_dir / "golemfile.lock").exists()
+
+
+def test_lock_example_overrides_a_version_below_the_root(example_tmp_path):
+    # The metrics only write the numbers in `deps=`, with the version that the override
+    # replaces.
+    require_cxx_compiler()
+
+    project_dir = copy_example_project("lock", example_tmp_path)
+    cache_dir = example_tmp_path / "cache"
+
+    run_golem(
+        project_dir,
+        cache_dir,
+        "configure",
+        "--variant=debug",
+        "--overrides-configuration=overrides.json",
+    )
+    run_golem(project_dir, cache_dir, "resolve")
+    run_golem(project_dir, cache_dir, "dependencies")
+    run_golem(project_dir, cache_dir, "build")
+
+    (lock,) = read_locks(project_dir)
+    entries = {
+        entry["request"]["location"].rsplit("/", 1)[-1]: entry
+        for entry in lock["entries"]
+    }
+    numbers = entries["numbers#1.0.0"]
+    assert numbers["resolved"]["version"]["reference"] == "v1.0.0"
+    assert numbers["id"] in arrow_ids(entries["metrics"]["dependencies"])
+
+    result = run_binary(program_path(project_dir, "hello-lock-debug"), project_dir)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[1] == "[2] 1042 requests"
 
 
 def test_lock_example_locks_everything_the_root_declares(example_tmp_path):
@@ -645,7 +696,7 @@ def test_a_kept_version_reaches_the_whole_tree(example_tmp_path, declared):
     # outer does not know of it and a newer version of it is out.
     require_cxx_compiler()
 
-    repositories = example_tmp_path / "repositories"
+    repositories = example_tmp_path / "made-repositories"
     clock = make_repository(repositories, "clock")
     make_repository(repositories, "inner", "clock")
     make_repository(repositories, "outer", "inner")
@@ -679,7 +730,7 @@ def test_a_reused_dependency_keeps_the_record_of_its_overrides(example_tmp_path)
     # changes the clock below it.
     require_cxx_compiler()
 
-    repositories = example_tmp_path / "repositories"
+    repositories = example_tmp_path / "made-repositories"
     clock = make_repository(repositories, "clock")
     release(clock, "v1.1.0")
     make_repository(repositories, "inner", "clock")
@@ -712,63 +763,6 @@ def test_a_reused_dependency_keeps_the_record_of_its_overrides(example_tmp_path)
     record = project_dir / "build" / "golem" / "resolution" / "overrides.json"
     (effect,) = json.loads(record.read_text(encoding="utf-8"))["overridden"]
     assert effect["id"] == resolved_clock["id"]
-
-
-def test_an_overridden_dependency_only_written_in_deps_is_locked_and_used(
-    example_tmp_path,
-):
-    # The root and the inner both write the timer in `deps=` only, with a version, and
-    # an override replaces that version.
-    require_cxx_compiler()
-
-    repositories = example_tmp_path / "repositories"
-    timer = make_repository(repositories, "timer")
-    release(timer, "v1.1.0")
-    inner = make_repository(repositories, "inner")
-    asked = "git+" + timer.as_uri() + "#^1.0.0"
-    (inner / "golemfile.py").write_text(
-        "def configure(project):\n"
-        f'    project.library(name="inner", source=["src"], deps=["{asked}"])\n',
-        encoding="utf-8",
-    )
-    run_git(inner, "add", "--all")
-    release(inner, "v1.1.0")
-
-    project_dir = copy_example_project("lock", example_tmp_path)
-    cache_dir = example_tmp_path / "cache"
-    used = [f"git+{inner.as_uri()}", asked]
-    (project_dir / "golemfile.py").write_text(
-        "def configure(project):\n"
-        f'    project.program(name="hello", source=["src"], deps={used})\n',
-        encoding="utf-8",
-    )
-    (project_dir / "src" / "main.cpp").write_text(
-        "extern int timer;\nint main() { return timer; }\n", encoding="utf-8"
-    )
-    override = {"repository": timer.as_uri(), "version": "1.0.0"}
-    (project_dir / "overrides.json").write_text(json.dumps([override]), "utf-8")
-
-    run_golem(
-        project_dir,
-        cache_dir,
-        "configure",
-        "--variant=debug",
-        "--link=static",
-        "--overrides-configuration=overrides.json",
-    )
-    run_golem(project_dir, cache_dir, "resolve")
-    run_golem(project_dir, cache_dir, "dependencies")
-    run_golem(project_dir, cache_dir, "build")
-
-    (lock,) = read_locks(project_dir)
-    entries = {
-        entry["request"]["location"].rsplit("/", 1)[-1]: entry
-        for entry in lock["entries"]
-    }
-    assert set(entries) == {"inner", "timer#1.0.0"}
-    locked_timer = entries["timer#1.0.0"]
-    assert locked_timer["resolved"]["version"]["reference"] == "v1.0.0"
-    assert arrow_ids(entries["inner"]["dependencies"]) == [locked_timer["id"]]
 
 
 def test_modules_example_resolves_dependencies_builds_and_runs_named_modules(

@@ -1466,11 +1466,12 @@ def test_run_command_with_msvisualcpp_uses_cmd_wrapper_without_shell(monkeypatch
 # -- overrides: the precedence and the memo Context still owns ---------------
 
 
-def make_overrides_context(tmp_path, monkeypatch):
+def make_overrides_context(tmp_path, monkeypatch, is_root=True):
     project_dir = tmp_path / "project"
     project_dir.mkdir(exist_ok=True)
     context = make_repository_context(project_dir=project_dir, deps_resolve=False)
     context.resolved_overrides = ""
+    context.is_root_project = lambda: is_root
     monkeypatch.setattr(
         context, "make_build_path", lambda path: str(tmp_path / "build" / path)
     )
@@ -1494,6 +1495,28 @@ def test_an_explicit_configuration_stands_in_for_the_overlays(monkeypatch, tmp_p
     assert [override.repository for override in overrides] == ["https://host/fmt.git"]
 
 
+def test_a_relative_override_starts_from_the_root_project(monkeypatch, tmp_path):
+    # The file is not in the project, and a dependency reads what the root hands down.
+    root, project_dir = make_overrides_context(tmp_path, monkeypatch)
+    (project_dir / "mylib").mkdir()
+    path = tmp_path / "shared" / "overrides.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps([{"location": "mylib"}]), encoding="utf-8")
+    monkeypatch.setenv("GOLEM_OVERRIDES_CONFIGURATION", str(path))
+
+    (in_root,) = root.load_overrides_configuration()
+
+    dependency, _ = make_overrides_context(tmp_path, monkeypatch, is_root=False)
+    dependency.get_project_dir = lambda: str(tmp_path / "elsewhere")
+    monkeypatch.setenv("GOLEM_OVERRIDES_CONFIGURATION", root.resolved_overrides)
+    (in_dependency,) = dependency.load_overrides_configuration()
+
+    expected = (project_dir / "mylib").resolve().as_uri()
+    assert in_root.get_source_location() == expected
+    assert in_dependency.get_source_location() == expected
+    assert dependency.resolved_overrides == root.resolved_overrides
+
+
 def test_the_resolved_overrides_path_is_worked_out_once(monkeypatch, tmp_path):
     # Sub-builds are handed this memo, so it must survive being read again.
     context, project_dir = make_overrides_context(tmp_path, monkeypatch)
@@ -1502,7 +1525,7 @@ def test_the_resolved_overrides_path_is_worked_out_once(monkeypatch, tmp_path):
 
     context.load_overrides_configuration()
     resolved = context.resolved_overrides
-    assert resolved == str(project_dir / "explicit.json")
+    assert resolved == str(tmp_path / "build" / "overrides.json")
 
     monkeypatch.delenv("GOLEM_OVERRIDES_CONFIGURATION")
     context.load_overrides_configuration()
@@ -2821,6 +2844,23 @@ def test_a_dependency_stays_in_scope_when_its_version_is_overridden(tmp_path):
 
     assert before[-1].implicit and before[-1].version == "2.0.0"
     assert context.list_dependencies_in_scope() == before
+
+
+@pytest.mark.parametrize("is_root", [True, False])
+def test_a_build_reaches_a_dependency_whose_version_is_overridden(tmp_path, is_root):
+    context = make_scoped_context(tmp_path, is_root=is_root)
+    url = "https://host/implied.git"
+    library = context.project.library(name="other", deps=[url + "#^1.0.0"])
+    context.project.normalize()
+    context.imply_dependencies_from_references()
+    override = Dependency(repository=url, version="2.0.0")
+    override.update_source(str(tmp_path))
+    overrides.apply_overrides([override], context.project.deps)
+    reached = []
+
+    context.recursively_apply_to_deps(library, lambda _, dep: reached.append(dep))
+
+    assert [dep.version for dep in reached] == ["2.0.0"]
 
 
 @pytest.mark.parametrize("is_root", [True, False])

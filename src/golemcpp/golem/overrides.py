@@ -33,8 +33,10 @@ OVERRIDDEN_MEMBERS = (
 
 def read_overrides(path, project_dir):
     """
-    The overrides a configuration file carries, each naming the source it
-    overrides the way a project file names one.
+    Read the overrides of a configuration file, each naming the source it overrides
+    the way a project file names one.
+
+    A relative path is resolved from the given project, as in its project file.
     """
     with open(path, "r") as fp:
         entries = json.load(fp)
@@ -42,9 +44,19 @@ def read_overrides(path, project_dir):
     overrides = []
     for entry in entries:
         override = Dependency.unserialize_from_json(entry)
-        # An override names its source the way a project file does, so a
-        # `location` resolves and a relative path lands on the project.
-        override.update_source(project_dir)
+        # An override names its source the way a project file does, because overrides
+        # are matched by the source.
+        #
+        # But, for this to work in a whole tree with dependencies referring to their
+        # source with relative paths, the match has to happen on absolute paths.
+        #
+        # Therefore, the root project first makes all these sources absolute before
+        # handing the overrides down to its dependencies.
+        if not override.resolved.locator:
+            # Only the root project must see overrides that are not resolved yet, i.e.
+            # overrides that don't have the absolute paths corresponding to their
+            # relative paths, if any.
+            override.update_source(project_dir)
         overrides.append(override)
 
     return overrides

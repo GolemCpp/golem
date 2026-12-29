@@ -895,19 +895,42 @@ class Context:
         return self.project.origin_dir
 
     def load_overrides_configuration(self):
+        """
+        Load the overrides that apply to the whole tree, None when there are none.
+
+        The root project decides them, therefore a relative path in them is resolved
+        from the root project. The dependencies are handed down a file where the
+        sources are already resolved.
+        """
         if not self.resolved_overrides:
-            # An explicit configuration file names the overrides outright and
-            # stands in for the whole overlay stack. The setting is declared a
-            # path, so it already arrives absolute.
+            # An explicit configuration file contains the overrides and stands in for
+            # the whole overlay stack.
             self.resolved_overrides = (
-                self.get_settings().get("GOLEM_OVERRIDES_CONFIGURATION")
-                or self.load_overlay_overrides()
+                self.load_explicit_overrides() or self.load_overlay_overrides()
             )
 
         if not self.resolved_overrides or not os.path.exists(self.resolved_overrides):
             return None
 
         return overrides.read_overrides(self.resolved_overrides, self.get_project_dir())
+
+    def load_explicit_overrides(self):
+        """
+        Load the overrides of the configuration file found in the settings, and return
+        the path of the file to hand down.
+
+        The root project writes a copy where the sources are resolved, hands it down to
+        its dependencies, and they use it as it is.
+        """
+        path = self.get_settings().get("GOLEM_OVERRIDES_CONFIGURATION")
+
+        if not path or not os.path.exists(path) or not self.is_root_project():
+            return path
+
+        return overrides.write_overrides(
+            overrides.read_overrides(path, self.get_project_dir()),
+            self.make_build_path(overrides.OVERRIDES_FILENAME),
+        )
 
     def load_overlay_overrides(self):
         """The overrides the configured overlays contribute, installed then read."""
@@ -2717,8 +2740,8 @@ class Context:
             "--export",
         ]
 
-        # The overlays are already layered into one file here; the sub-build gets
-        # that result rather than the overlays, so it does not re-resolve them.
+        # The overrides are already in one file here, layered from the overlays or not,
+        # and their sources are resolved. So the sub-build has nothing left to resolve.
         configure_options.append(
             "{}={}".format(
                 settings.get_setting("overrides.configuration").option_flag,

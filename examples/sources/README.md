@@ -21,4 +21,6 @@ Dependencies between these dummy projects are declared with relative paths:
 project.dependency(name="clock", directory="../clock", link="static")
 ```
 
-For simplicity, they are built static so that none of them needs a macro to export its symbols on Windows.
+[metrics](metrics) also uses [numbers](../repositories/numbers), a generated Git repository, because a directory has no version.
+
+For simplicity, they are built static so that none of them needs a macro to export its symbols on Windows. To build one of them on its own there, configure it with `--link=static`.

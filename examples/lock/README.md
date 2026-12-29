@@ -10,13 +10,21 @@ The project has a dependency tree with a diamond.
             ┌── logger ──┐             ┌── clock
 hello-lock ─┤            ├─ formatter ─┤
             └── metrics ─┘             └── letters
+                   │
+                   └── numbers
 ```
 
 Note that `letters` has no project file, so a recipe of the [local cookbook](../cookbook) serves it. [.golem/config.json](.golem/config.json) names that cookbook.
 
-The sources of these dependencies are in [../sources](../sources).
+The sources of these dependencies are in [../sources](../sources), except `numbers`, which is a Git repository generated from [../repositories](../repositories).
 
 ## Build instructions
+
+Generate the Git repository of `numbers`:
+
+```bash
+python ../repositories/generate.py
+```
 
 Build the program:
 
@@ -49,9 +57,10 @@ In this lock, we have:
 
 Each entry holds what was asked, `request`, and what that resolved to, `resolved`. In `resolved`:
 
-- `conditioned_on` names the fields the conditions of the dependency test, and the ones below it. So every entry has `osystem`, except `clock`.
+- `conditioned_on` names the fields the conditions of the dependency test, and the ones below it. So every entry has `osystem`, except `clock` and `numbers`.
 - `recipe` is only on `letters`, the other dependencies have their own project file.
-- `content` is on every entry, because a copied directory has no revision.
+- `version` is only on `numbers`, the only Git repository. It holds the tag that `^1.0.0` resolved to, `v1.1.0`, and its revision.
+- `content` is on every other entry, because a copied directory has no revision.
 
 ### The diamond works thanks to the entry's id
 
@@ -71,11 +80,30 @@ As a consequence, unlike the dependency tree shown above that describes what the
             ┌── logger ──┐             ┌── letters
 hello-lock ─┤            ├─ formatter ─┤
             └── metrics ─┘             └── clock
-                   │                         │
-                   └─────────────────────────┘
+                 │ │                         │
+                 │ └─────────────────────────┘
+                 └── numbers
 ```
 
 Indeed, `metrics` declares `clock` directly for `metrics-stamped`, but this library isn't imported by `hello-lock`.
+
+### An override changes a version anywhere in the tree
+
+`metrics` asks for `numbers` at `^1.0.0`. The project doesn't know about `numbers`, but its [overrides.json](overrides.json) can force another version, here `1.0.0`:
+
+```bash
+golem configure --variant=debug --cache-directory=cache --overrides-configuration=overrides.json
+golem resolve
+golem dependencies
+golem build
+```
+
+In the lock, `numbers` is now asked at `1.0.0` and resolved to `v1.0.0`. The program shows the difference too, since only `1.1.0` separates the thousands:
+
+```text
+[2] 1,042 requests    without the override
+[2] 1042 requests     with the override
+```
 
 ## Inspect the cache
 
@@ -98,7 +126,7 @@ With cache minimization on, as it is by default, `<resource>` and `<build-profil
 
 ## Why this lock is not committed
 
-Here, the dependencies are declared with relative paths, which resolve to an identity composed from where that directory is. So this project's lock is bound to the machine it was resolved on. But a project depending on repositories has a lock that holds for every machine, of course.
+Here, the dependencies are asked with relative paths, which resolve to an identity composed from where that directory is. So this project's lock is bound to the machine it was resolved on. But a project depending on repositories (e.g. on GitHub) has a lock that holds for every machine, of course.
 
 ## Start a clean session
 
