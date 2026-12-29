@@ -214,13 +214,36 @@ def test_a_subtree_lock_holds_the_values_its_entry_was_resolved_for():
     assert below_b.resolved_for == {"osystem": "linux", "link": "shared"}
 
 
+@pytest.mark.parametrize("state", [lockfile.PENDING, lockfile.RESOLVING])
+def test_a_subtree_lock_is_refused_for_an_incomplete_entry(state):
+    lock, b, *_ = make_chain()
+    lock.add(replace(b, state=state))
+
+    with pytest.raises(ValueError, match="is still {}".format(state)):
+        lock.subtree(b.id, make_values())
+
+
+def test_a_lock_is_only_extracted_from_complete_entries():
+    lock, b, c, *_ = make_chain()
+    # An incomplete entry that no arrow reaches doesn't matter.
+    lock.add(replace(b, state=lockfile.RESOLVING))
+    assert c.id in lock.extract_lock_from(arrows(c.id), make_values(), []).entries
+
+    lock, b, c, d_plain, _ = make_chain()
+    lock.add(replace(d_plain, state=lockfile.PENDING))
+    with pytest.raises(ValueError, match="is still pending"):
+        lock.extract_lock_from(arrows(b.id), make_values(), [])
+
+
 def test_a_lock_is_resolved_for_what_it_and_its_dependencies_are_conditioned_on():
     lock, b, *_ = make_chain()
     lock.add(conditioned_on(b, "link", "variant"))
 
-    lock.settle_resolved_for(make_values(), ["osystem", "link"])
+    extracted = lock.extract_lock_from(
+        lock.dependencies, make_values(), ["osystem", "link"]
+    )
 
-    assert lock.resolved_for == {
+    assert extracted.resolved_for == {
         "link": "shared",
         "osystem": "linux",
         "variant": "release",
@@ -400,6 +423,222 @@ def test_a_source_resolved_twice_is_a_conflict():
 
     with pytest.raises(ValueError, match="resolved twice"):
         parent.merge(child)
+
+
+def test_a_path_leading_to_two_directories_is_a_conflict():
+    parent = Lock()
+    parent.add(asked_as("directory+../formatter", "file:///srv/one/formatter"))
+    child = Lock()
+    child.add(asked_as("directory+../formatter", "file:///srv/two/formatter"))
+
+    with pytest.raises(ValueError, match="resolved twice"):
+        parent.merge(child)
+
+
+def test_an_entry_added_after_a_merge_can_be_a_conflict():
+    # A dependency is added once resolved, therefore after what is below it.
+    lock = Lock()
+    lock.merge_entry(asked_as("directory+lib", "file:///srv/lib/lib"))
+
+    with pytest.raises(ValueError, match="resolved twice"):
+        lock.merge_entry(asked_as("directory+lib", "file:///srv/lib"))
+
+
+def test_two_requests_of_one_source_may_be_conditioned_on_different_fields():
+    parent = Lock()
+    plain = conditioned_on(make_entry("d"), "osystem")
+    parent.add(plain)
+    child = Lock()
+    flagged = conditioned_on(
+        make_entry("d", configuration={"defines": ["X"]}), "osystem", "variant"
+    )
+    child.add(flagged)
+
+    parent.merge(child)
+
+    assert set(parent.entries) == {plain.id, flagged.id}
+
+
+def pending(entry, *dependencies):
+    """The entry as a project declares it, before its dependency is resolved."""
+    return replace(
+        entry,
+        state=lockfile.PENDING,
+        dependencies=arrows(*[held.id for held in dependencies]),
+    )
+
+
+def lock_of(*entries):
+    return Lock(entries={entry.id: entry for entry in entries})
+
+
+def test_a_complete_entry_replaces_a_pending_one_and_never_the_reverse():
+    complete = conditioned_on(make_entry("d"), "osystem")
+
+    for first, second in (
+        (pending(complete), complete),
+        (complete, pending(make_entry("d"))),
+    ):
+        lock = Lock()
+        lock.merge_entry(first)
+        lock.merge_entry(second)
+        assert lock.entries == {complete.id: complete}
+
+
+def test_two_complete_entries_have_to_be_equal():
+    lock = Lock()
+    lock.merge_entry(replace(make_entry("d"), built="aa11"))
+    # A build directory is named again once the whole lock is known.
+    lock.merge_entry(replace(make_entry("d"), built="bb22"))
+
+    with pytest.raises(ValueError, match="twice, and differently"):
+        lock.merge_entry(conditioned_on(make_entry("d"), "osystem"))
+
+
+def test_a_pending_lock_has_one_resolving_entry():
+    a, b, done = make_entry("a"), make_entry("b"), make_entry("done")
+    lock = Lock(dependencies=arrows(a.id, done.id))
+    lock.entries = lock_of(pending(a), pending(b), done).entries
+
+    below = lock.make_pending_lock(a.id)
+    below.initialize_resolving_arrows(arrows(b.id))
+    deeper = below.make_pending_lock(b.id)
+
+    assert below.find_resolving_entry().id == a.id
+    assert {entry.id: entry.state for entry in deeper.entries.values()} == {
+        a.id: lockfile.PENDING,
+        b.id: lockfile.RESOLVING,
+        done.id: "",
+    }
+    assert [entry.id for entry in deeper.list_resolving_chain()] == [a.id, b.id]
+    # The lock it is made from stays as it is.
+    assert lock.find_resolving_entry() is None
+    assert lock.entries[a.id].dependencies == ()
+
+
+def test_the_resolving_arrows_are_initialized_only_once():
+    a, b, c = make_entry("a"), make_entry("b"), make_entry("c")
+    root = lock_of(pending(a), pending(b), pending(c))
+    root.initialize_resolving_arrows(arrows(a.id))
+    below = root.make_pending_lock(a.id)
+    below.initialize_resolving_arrows(arrows(b.id))
+
+    for lock, held in ((root, arrows(a.id)), (below, arrows(b.id))):
+        with pytest.raises(ValueError, match="already set"):
+            lock.initialize_resolving_arrows(arrows(c.id))
+        assert lock.list_resolving_arrows() == held
+
+
+def test_the_chain_goes_through_every_project_being_resolved():
+    # The root and A both declare C too, which A reaches through B here.
+    a, b, c = make_entry("a"), make_entry("b"), make_entry("c")
+    lock = Lock(dependencies=arrows(c.id, a.id))
+    lock.entries = lock_of(pending(c), pending(b, c), pending(a, c, b)).entries
+
+    chain = lock.make_pending_lock(c.id).list_resolving_chain()
+
+    assert [entry.id for entry in chain] == [a.id, b.id, c.id]
+
+
+def test_a_sibling_waiting_or_resolved_is_not_in_the_chain():
+    c = make_entry("c")
+    waiting = pending(make_entry("waiting"))
+    resolved = make_entry("resolved")
+    lock = Lock(dependencies=arrows(waiting.id, resolved.id, c.id))
+    lock.entries = lock_of(waiting, resolved, pending(c)).entries
+
+    below = lock.make_pending_lock(c.id)
+
+    assert [entry.id for entry in below.list_resolving_chain()] == [c.id]
+    below.initialize_resolving_arrows(arrows(waiting.id, resolved.id))
+    assert below.list_resolving_arrows() == arrows(waiting.id, resolved.id)
+
+
+def located(name, revision="", link="shared"):
+    locator = "https://host/{}.git".format(name)
+    return pending(
+        LockEntry(
+            request=RequestedBuild(location="git+" + locator, link=link),
+            resolved=BuildResolution(
+                locator=locator,
+                kind="git",
+                identity=SourceId.from_locator(locator),
+                version=ResolvedVersion(reference="v1", revision=revision or name),
+            ),
+        )
+    )
+
+
+@pytest.mark.parametrize("link", ["shared", "static"])
+def test_a_cycle_is_refused_and_printed_from_the_root(link):
+    # Asked another way, it is another entry, but still the source being resolved.
+    a, b, again = located("a"), located("b"), located("a", link=link)
+    lock = Lock(dependencies=arrows(a.id))
+    lock.entries = lock_of(replace(a, dependencies=arrows(b.id)), b).entries
+    below = lock.make_pending_lock(b.id)
+    below.merge_entry(again)
+
+    with pytest.raises(RuntimeError) as refusal:
+        below.initialize_resolving_arrows(arrows(again.id))
+
+    assert str(refusal.value).splitlines()[0] == (
+        "The dependencies form a cycle: root project -> https://host/a.git#a -> "
+        "https://host/b.git#b -> https://host/a.git#a"
+    )
+
+
+def test_a_version_is_found_by_the_source_and_the_version_asked():
+    entry = asked_as("git+../clock#^1.0.0", "file:///one/clock", revision="cccc")
+    lock = lock_of(entry)
+    elsewhere = replace(
+        entry.resolved, identity=SourceId.from_locator("file:///two/clock")
+    )
+    other_version = replace(entry.request, location="git+../clock#^2.0.0")
+    other_regex = replace(entry.request, version_regex="v(.*)")
+
+    assert lock.find_version(entry.request, entry.resolved).revision == "cccc"
+    assert lock.find_version(entry.request, elsewhere) is None
+    assert lock.find_version(other_version, entry.resolved) is None
+    assert lock.find_version(other_regex, entry.resolved) is None
+
+
+def test_a_version_is_never_shared_between_a_repository_and_a_copied_directory():
+    # One path, therefore one identity, whether it is cloned or copied.
+    identity = SourceId.from_locator("file:///one/clock")
+    repository = LockEntry(
+        request=RequestedBuild(location="git+file:///one/clock"),
+        resolved=BuildResolution(
+            kind="git",
+            identity=identity,
+            version=ResolvedVersion(reference="v1", revision="cccc"),
+        ),
+    )
+    directory = LockEntry(
+        request=RequestedBuild(location="directory+file:///one/clock"),
+        resolved=BuildResolution(kind="directory", identity=identity),
+    )
+
+    def find_version(held, asked):
+        return lock_of(*held).find_version(asked.request, asked.resolved)
+
+    assert find_version([repository], directory) is None
+    assert find_version([directory], repository) is None
+    assert find_version([directory, repository], repository).revision == "cccc"
+
+
+def test_a_state_is_only_written_and_read_in_a_pending_lock(tmp_path):
+    path = str(tmp_path / "golemfile.lock")
+    entry = pending(make_entry("d"))
+    written = Lockfile(locks=[lock_of(entry)])
+
+    with pytest.raises(ValueError, match="still pending"):
+        written.write(path)
+
+    written.write(path, is_pending=True)
+    with pytest.raises(ValueError, match="still pending"):
+        Lockfile.read(path)
+    (read,) = Lockfile.read(path, is_pending=True).locks
+    assert read.entries == {entry.id: entry}
 
 
 def test_a_lockfile_round_trips_through_disk(tmp_path):

@@ -101,6 +101,12 @@ class RequestedBuild:
         return safe_part.digest(self.canonical(), lock_built_digest.LOCK_DIGEST_LENGTH)
 
     @property
+    def version(self) -> str:
+        """The version, found in `location`."""
+        _, version = source_location.split_version(self.location)
+        return version
+
+    @property
     def resolution_key(self) -> tuple:
         """
         Get what a resolution is looked up by: asked source, asked version.

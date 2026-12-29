@@ -406,10 +406,12 @@ class Dependency(Configuration):
         )
 
     def build(self, context, config):
-        context.dep_command(config, self, "build", False)
+        """Build what is missing of this dependency, and use it."""
+        context.dep_command(config, self, "build")
 
-    def configure(self, context, config):
-        context.dep_command(config, self, "resolve", False)
+    def use_export(self, context, config):
+        """Use what this dependency exported, and refuse it when that is missing."""
+        context.dep_command(config, self, "use")
 
     RESOLVED_MEMBER = "resolved"
 

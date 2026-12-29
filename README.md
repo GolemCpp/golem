@@ -60,6 +60,7 @@ Have a look at the full example in [examples/minimal](/examples/minimal).
 - [examples/advanced](/examples/advanced) - Customize and force dependency options.
 - [examples/cache](/examples/cache) - Control cache directories and cache resolution policy.
 - [examples/conditions](/examples/conditions) - Build with platform-aware conditions in the project file.
+- [examples/conflict-cycle](/examples/conflict-cycle) - See how a cycle between dependencies is refused.
 - [examples/cppfront](/examples/cppfront) - Basic cppfront program.
 - [examples/dependencies](/examples/dependencies) - Override resolved dependency versions with `overrides.json`.
 - [examples/hello](/examples/hello) - Smallest Hello World program.

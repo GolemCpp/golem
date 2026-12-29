@@ -2,14 +2,18 @@
 
 Small dummy projects the examples beside them may depend on.
 
-Each one is a Golem project of its own:
+| source                 | what it does                                       | project file                                     | declared by                                                  |
+| ---------------------- | -------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------ |
+| [checks](checks)       | compares a value with the expected one             | `golemfile.py`                                   | [clock](clock), for its test program                         |
+| [clock](clock)         | stamps a line                                      | `golemfile.py`                                   | [formatter](formatter), [metrics](metrics)                   |
+| [formatter](formatter) | prefixes a message with a stamp, quietly or loudly | `golemfile.py`                                   | [logger](logger), [metrics](metrics)                         |
+| [journal](journal)     | writes a line behind a prefix                      | `golemfile.py`                                   | [settings](settings), [../conflict-cycle](../conflict-cycle) |
+| [letters](letters)     | converts letters to upper case                     | none, served by a [recipe](../cookbook/@letters) | [formatter](formatter)                                       |
+| [logger](logger)       | writes a formatted line                            | `golemfile.py`                                   | [../lock](../lock)                                           |
+| [metrics](metrics)     | writes a formatted count                           | `golemfile.py`                                   | [../lock](../lock)                                           |
+| [settings](settings)   | reads a setting                                    | `golemfile.py`                                   | [journal](journal)                                           |
 
-| source | what it does | declared by |
-| --- | --- | --- |
-| [clock](clock) | stamps a line | [formatter](formatter) |
-| [formatter](formatter) | prefixes a message with a stamp, quietly or loudly | [logger](logger), [metrics](metrics) |
-| [logger](logger) | writes a formatted line | [../lock](../lock) |
-| [metrics](metrics) | writes a formatted count | [../lock](../lock) |
+[journal](journal) and [settings](settings) depend on each other on purpose, so they can be neither resolved nor built.
 
 Dependencies between these dummy projects are declared with relative paths:
 

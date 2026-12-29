@@ -1,5 +1,5 @@
 """
-What the overrides in effect changed about the dependencies below a project.
+What the overrides in effect changed in the subtree of a project.
 
 Written beside the dependency's lock. This is purely informative for troubleshooting
 purposes. An override is a patch, and this file records what changed to explain what
@@ -73,7 +73,7 @@ class OverridesRecord:
             self.effects.setdefault(effect.id, effect)
 
     def narrow(self, ids) -> "OverridesRecord":
-        """Read this record for the given entries alone, the others left out."""
+        """Read this record for the given entries alone."""
         return OverridesRecord(
             effects={
                 entry_id: self.effects[entry_id]

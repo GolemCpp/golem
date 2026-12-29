@@ -18,7 +18,8 @@ DIRECTORY_NAME = "resolution"
 # What a golem directory is called under a build directory.
 GOLEM_DIRNAME = "golem"
 
-# What a resolve under work writes until it is settled.
+# Pending locks are handed down to a dependency to inform it about what's being resolved.
+# This helps to detect cycles, among other things.
 PENDING_SUFFIX = ".pending"
 
 
@@ -41,7 +42,7 @@ class ResolutionStore:
 
     @property
     def pending_lock_path(self) -> str:
-        """Where a resolve under work keeps the lock it is still filling."""
+        """Where the pending lock handed down by the parent sits."""
         return self.lock_path + PENDING_SUFFIX
 
     @property

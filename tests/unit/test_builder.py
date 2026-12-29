@@ -18,16 +18,15 @@ def make_recording_context(observed, directory=""):
         )
 
     context = SimpleNamespace(
-        deps_to_resolve=None,
         deps_resolve=False,
         deps_build=False,
         build_on=False,
         context=SimpleNamespace(targets=["ignored"]),
         make_golem_path=lambda path: os.path.join(directory, path),
     )
-    context.environment = lambda resolve_dependencies=False: record("environment")
-    context.resolve_recursively = lambda: record("resolve_recursively")
-    context.save_resolved_dependencies = lambda: record("save_resolved_dependencies")
+    context.environment = lambda start_resolve=False: record("environment")
+    context.resolve_subtrees = lambda: record("resolve_subtrees")
+    context.save_lock = lambda: record("save_lock")
     context.build = lambda: record("build")
     context.dependencies = lambda: record("dependencies")
     return context
@@ -45,8 +44,8 @@ def test_resolve_is_the_command_that_may_reach_a_remote(monkeypatch, tmp_path):
 
     assert observed == [
         ("environment", True, True),
-        ("resolve_recursively", True, True),
-        ("save_resolved_dependencies", True, True),
+        ("resolve_subtrees", True, True),
+        ("save_lock", True, True),
     ]
     assert network.is_allowed() is False
     assert advertisement_store.directory_in_use() == ""

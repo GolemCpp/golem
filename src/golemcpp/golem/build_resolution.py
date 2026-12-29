@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from dataclasses import field
 
 from golemcpp.golem import lock_built_digest
+from golemcpp.golem import source_location
 from golemcpp.golem.dependency_resolution import DependencyResolution
 from golemcpp.golem.dependency_resolution import RecipeLink
 from golemcpp.golem.resolved_version import ResolvedVersion
@@ -93,12 +94,26 @@ class BuildResolution:
             )
         )
 
+    def has_same_source(self, other: "BuildResolution") -> bool:
+        """
+        Check whether both resolutions are of the same source and version.
+
+        Useful to sort resolutions per source they address.
+        """
+        return (self.identity, self.version) == (other.identity, other.version)
+
     def describe(self) -> str:
         """Describe a resolution in one line (source and revision)"""
         parts = [str(self.identity)] if self.identity else []
         if self.version.revision:
             parts.append(self.version.revision)
         return " ".join(parts) or "nothing"
+
+    def describe_source_location(self) -> str:
+        """Describe the source location, with its revision if any."""
+        if not self.version.revision:
+            return self.locator
+        return self.locator + source_location.VERSION_SEPARATOR + self.version.revision
 
     def to_dependency_resolution(self) -> "DependencyResolution":
         """

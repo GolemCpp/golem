@@ -127,11 +127,15 @@ class Context:
 
         self.load_project()
 
-        # The lock of this project under this context
+        # The lock of this project under this context, complete.
         self.lock = None
 
+        # While resolving, everything known of the whole tree so far. It starts from the
+        # pending lock handed down, and grows with what is resolved here. The lock of
+        # this project is extracted from it at the end. (see `lockfile`)
+        self.working_lock = None
+
         self.compiler_commands = []
-        self.deps_to_resolve = []
 
         # Records build invocations, meant to run once, and only if something is
         # missing. By entry id, each holding the selections its build covered.
@@ -237,20 +241,7 @@ class Context:
             dependency.runtime_variant,
         )
 
-    @staticmethod
-    def make_dep_invocation_key(dependency):
-        """
-        Make a key to sort dependencies by what they ask to run build commands once.
-
-        Which source, built how, and what is asked of it.
-        """
-        return (
-            Context.make_dependency_unique_identifier(dependency),
-            tuple(dependency.imports),
-            tuple(dependency.targets),
-        )
-
-    def load_resolved_dependencies(self):
+    def load_lock(self):
         """
         Load resolved dependencies in the lock for this context.
         """
@@ -260,10 +251,10 @@ class Context:
         if self.lock is not None:
             return
 
-        # No lock file is only acceptable if there is no declared dependencies
+        # No lock file is only acceptable if there is no dependency in scope
 
         if not os.path.isfile(self.get_lock_path()):
-            if self.list_declared_dependencies():
+            if self.list_dependencies_in_scope():
                 raise RuntimeError(
                     "No lock at {}: run golem resolve first".format(
                         self.get_lock_path()
@@ -289,7 +280,7 @@ class Context:
 
         # Update the project dependencies
 
-        for dependency in self.list_declared_dependencies():
+        for dependency in self.list_dependencies_in_scope():
             # Match exacly by the whole request. In case a request drifts (link change),
             # it prevents matching an unrelated resolution.
             entry = self.lock.entries.get(self.make_requested_build_for(dependency).id)
@@ -303,7 +294,11 @@ class Context:
         Cookbooks are where the information is. So they are made available here, either
         fetched or read out, depending on if at resolve time.
         """
-        declared = [dep for dep in self.project.deps if dep.is_declared_by_identity()]
+        declared = [
+            dep
+            for dep in self.list_dependencies_in_scope()
+            if dep.is_declared_by_identity()
+        ]
         if not declared:
             return
 
@@ -319,13 +314,24 @@ class Context:
                 identity, resolver.resolve(identity, report=False)
             )
 
-    def resolve_dependencies(self):
+    def start_resolve(self):
         """
-        Settle every dependency on a version, and record what they settled on.
+        Start the resolve of this project, from what is already known of the tree.
 
-        `--only-update-dependencies-regex` prevents changes on matching dependencies.
+        It goes as follows:
+        - drop the previous lock
+        - settle every dependency in scope on a version
+        - mark them `pending` in the working lock, except when already complete
 
-        Found dependencies in the lock handed by the parent are reused.
+        A version is settled by:
+        - reusing the version already chosen in the tree
+        - reusing the version of the previous lock, if
+          `--only-update-dependencies-regex` doesn't match it.
+        - querying Git
+
+        What remains to be done after this function:
+        - resolving the subtrees of the `pending` dependencies (see `resolve_subtrees`)
+        - making and writing the complete lock (see `save_lock`)
         """
         Logs.info("Resolving versions of required dependencies")
 
@@ -333,44 +339,45 @@ class Context:
 
         self.settle_declarations()
 
-        # Load resolutions from the project lock and parent lock
+        # Load what is already known:
+        # - a pending lock handed by the parent, if resolving a dependency
+        # - a kept lock made from a previous lock, if not everything must be updated
 
-        kept = self.load_kept_resolutions()
-        known = self.load_known_resolutions()
+        self.working_lock = self.load_pending_lock()
+        kept_lock = self.load_kept_lock()
 
         # Clean up any previous lock
 
         self.forget_lock()
-        if os.path.exists(self.get_pending_lock_path()):
-            print("Cleaning up " + self.get_pending_lock_path())
-            os.remove(self.get_pending_lock_path())
 
         # Update the project dependencies
 
-        for dependency in self.project.deps:
-            # Two dependencies asking for one source at one version share one resolution.
-            key = self.make_requested_build_for(dependency).resolution_key
-            resolved = kept.get(key, known.get(key))
-            self.settle_dependency(dependency, resolved, allow_resolve=True)
-
-        # Write the lock
-
-        self.lock = Lock()
         self.overrides_record = overrides_record.OverridesRecord()
-        declared = self.list_declared_dependencies()
-        for dependency in declared:
-            self.lock.add(self.make_lock_entry(dependency))
+        in_scope = self.list_dependencies_in_scope()
+
+        for dependency in in_scope:
+
+            # Update the resolved version on the dependency
+
+            self.reuse_or_resolve_version(dependency, kept_lock)
+
+            # Update and mark PENDING the corresponding entry in the working lock
+
+            self.working_lock.merge_entry(
+                replace(self.make_lock_entry(dependency), state=lockfile.PENDING)
+            )
+
         # Two declarations of one source (dependency) asking different targets
         # are one lock entry and two arrows. Because a build directory is meant to
         # accumulates the asked targets. There is no build directory per target.
-        self.lock.dependencies = tuple(
-            self.make_dependency_arrow(dependency) for dependency in declared
+        self.working_lock.initialize_resolving_arrows(
+            self.make_dependency_arrow(dependency) for dependency in in_scope
         )
-        self.write_pending_lock()
 
     def settle_declarations(self):
         """
-        Settle every declaration from what it asks, before a lock is paired with it.
+        Settle every declaration in scope from what it asks, before a lock is paired
+        with it.
 
         An override rewrites a request, therefore it is applied before an identity
         is settled.
@@ -378,7 +385,7 @@ class Context:
         overrides_configuration = self.load_overrides_configuration()
         if overrides_configuration:
             self.overrides_changes = overrides.apply_overrides(
-                overrides_configuration, self.project.deps
+                overrides_configuration, self.list_dependencies_in_scope()
             )
 
         self.settle_dependency_identities()
@@ -398,12 +405,6 @@ class Context:
             return os.path.join(self.get_project_dir(), lockfile.LOCK_FILENAME)
         return self.make_resolution_store().lock_path
 
-    def get_pending_lock_path(self):
-        """
-        Get the path of the lock under work, while resolving dependencies.
-        """
-        return self.make_resolution_store().pending_lock_path
-
     def get_overrides_record_path(self):
         """
         Get the path of the overrides record.
@@ -412,7 +413,7 @@ class Context:
 
     def get_overrides_record(self):
         """
-        Get what the overrides changed, for every dependency below this project.
+        Get what the overrides changed in the subtree of this project.
         """
         if self.overrides_record is None:
             self.overrides_record = overrides_record.OverridesRecord.read(
@@ -465,25 +466,74 @@ class Context:
         """
         return condition.make_context_values(self)
 
-    def list_fields_in_conditions(self):
+    def list_definitions_in_scope(self):
         """
-        List the context fields the `when(...)` of this project name.
+        List the definitions and the exports of this project that are in scope.
+
+        Everything a root project declares is in scope, while only what a dependency
+        exports is in scope. As an example, this filters out any declared program in a
+        dependency.
+
+        Note that no selection of imports or targets narrows the scope further, for
+        the root project or for a dependency. Because a build directory is shared by
+        every selection of what is exported, and the lock is aligned on this behavior.
+        So, we do need to keep all of what is exported, even if the consumer project
+        may only use a narrower set.
+        """
+        if self.is_root_project():
+            return self.project.definitions + self.project.exports
+
+        # TODO: Only a library can be exported. If a program becomes exportable, decide
+        # here what needs to change to include it in the scope.
+        exported = [export.name for export in self.project.exports]
+        return [
+            definition
+            for definition in self.project.definitions
+            if definition.name in exported
+        ] + self.project.exports
+
+    def list_dependencies_in_scope(self):
+        """
+        List the declared dependencies that are in scope.
+
+        All of them for the root project, because its lock describes all of what the
+        project declares. But for a dependency, only the dependencies used by the
+        definitions in scope. (see `list_definitions_in_scope`)
+        """
+        declared = self.list_declared_dependencies()
+        if self.is_root_project():
+            return declared
+
+        used = [
+            self.find_dependency(reference)
+            for reference in self.gather_dependency_references(
+                self.list_definitions_in_scope()
+            )
+        ]
+        return [dep for dep in declared if any(dep is held for held in used)]
+
+    def list_condition_fields_in_scope(self):
+        """
+        List the context fields that the conditions in scope depend on, matched or not
+        by the current context.
+
+        E.g. `variant` for a `when(variant="debug")`.
         """
         named = set()
 
-        def visit(configuration):
-            for when_config in configuration.when_configs:
+        def visit(conditions):
+            for condition_held in conditions:
                 for name in condition.CONTEXT_FIELDS:
-                    if getattr(when_config, name):
+                    if getattr(condition_held, name):
                         named.add(name)
-                visit(when_config)
+                visit(condition_held.when_configs)
 
         for held in (
-            list(self.project.definitions)
-            + list(self.project.exports)
-            + list(self.project.deps)
+            self.list_definitions_in_scope() + self.list_dependencies_in_scope()
         ):
-            visit(held)
+            visit(held.when_configs)
+        # A configuration file is merged into every definition under its own condition.
+        visit(self.project.read_configurations(self))
         return sorted(named)
 
     def make_requested_build_for(self, dep):
@@ -547,65 +597,102 @@ class Context:
         ]
         self.cached_cookbooks = manager.make_available_all(cookbooks, fetch=fetch)
 
-    def settle_dependency(
-        self, dependency, resolution, allow_resolve=False, report=Logs.debug
-    ):
+    def settle_dependency(self, dependency, resolution, report=Logs.debug):
         """
         Settle the dependency on the given resolution, and report.
-
-        When no resolution, `allow_resolve` asks Git for a version instead.
         """
-        if resolution is not None:
-            dependency.resolved = dependency.resolved.adopt(resolution)
-        elif allow_resolve:
+        if resolution is None:
+            Logs.info("{}: not in the lock".format(dependency.get_display_name()))
+            return
+
+        dependency.resolved = dependency.resolved.adopt(resolution)
+        dependency.report_resolution(report)
+
+    def reuse_or_resolve_version(self, dependency, kept_lock):
+        """
+        Settle the dependency on a version.
+
+        A version already chosen in the tree, or kept from the previous lock, is
+        reused. Otherwise it is resolved, which asks Git and can access the network.
+        """
+        request = self.make_requested_build_for(dependency)
+
+        # The working lock may know, if the version was already chosen elsewhere in the
+        # tree, during this resolve.
+
+        working_lock_version = self.working_lock.find_version(
+            request, dependency.resolved
+        )
+
+        # Or the kept lock may know, if a previous resolve left a complete lock, and this
+        # one only updates some of its versions.
+
+        kept_lock_version = kept_lock.find_version(request, dependency.resolved)
+
+        # Pick the working lock version, otherwise the kept lock version.
+
+        version = working_lock_version or kept_lock_version
+
+        if version:
+            dependency.resolved = dependency.resolved.settle_version(version)
+        else:
+            # No previously settled version, no kept version, querying Git is needed.
             Logs.debug(
                 "Querying Git for {} at {}".format(
                     dependency.version, dependency.resolved.locator
                 )
             )
             dependency.resolve()
+
+        dependency.report_resolution(Logs.debug)
+
+    def load_pending_lock(self) -> Lock:
+        """
+        Load the pending lock handed down, or start one if none is handed down.
+
+        Only the root project isn't handed down a pending lock.
+        """
+        path = self.context.options.pending_lock
+        if not path:
+            return Lock()
+        return Lockfile.read(path, is_pending=True).locks[0]
+
+    def load_kept_lock(self) -> Lock:
+        """
+        Load the previous lock, if any, and return a narrowed one that only keeps
+        the entries whose version must not be updated.
+
+        Useful to update only some versions of the project when running a resolve again,
+        with the help of `--only-update-dependencies-regex` that orders to only update
+        the version of the entries matching the regex.
+
+        For this purpose, the root keeps a copy of the previous lock aside for its
+        dependencies, because a lock is meant to be dropped and replaced in a resolve.
+        """
+        regex = self.get_only_update_dependencies_regex()
+        if not regex:
+            return Lock()
+
+        if self.context.options.previous_lock:
+            previous = Lockfile.read(self.context.options.previous_lock).locks[0]
         else:
-            Logs.info("{}: not in the lock".format(dependency.get_display_name()))
-            return
+            previous = self.read_lock_for_this_context() or Lock()
+            Lockfile(locks=[previous]).write(self.get_previous_lock_path())
 
-        dependency.report_resolution(report)
+        pattern = re.compile(regex)
+        return Lock(
+            entries={
+                entry.id: entry
+                for entry in previous.entries.values()
+                if not pattern.match(entry.request.location)
+            }
+        )
 
-    def load_kept_resolutions(self):
-        """
-        Load the resolutions this project's previous lock holds.
-
-        Keyed by resolution key.
-
-        The requests matching `--only-update-dependencies-regex` are left alone.
-        """
-        if not self.get_only_update_dependencies_regex():
-            return {}
-
-        held = self.read_lock_for_this_context()
-        if held is None:
-            return {}
-
-        pattern = re.compile(self.get_only_update_dependencies_regex())
-        return {
-            entry.request.resolution_key: entry.resolved
-            for entry in held.entries.values()
-            if not pattern.match(entry.request.location)
-        }
-
-    def load_known_resolutions(self):
-        """
-        Load the resolutions the calling project already settled for the lock.
-
-        Keyed by resolution key.
-        """
-        if not self.context.options.lock:
-            return {}
-        handed = Lockfile.read(self.context.options.lock)
-        known = {}
-        for held in handed.locks:
-            for entry in held.entries.values():
-                known.setdefault(entry.request.resolution_key, entry.resolved)
-        return known
+    def get_previous_lock_path(self):
+        """Get the previous lock path, if any is expected to exist."""
+        return self.context.options.previous_lock or os.path.join(
+            self.get_resolve_directory(), lockfile.LOCK_FILENAME + ".previous"
+        )
 
     def forget_lock(self):
         """
@@ -651,14 +738,6 @@ class Context:
             dependencies=tuple(dependencies),
         )
 
-    def write_pending_lock(self):
-        """
-        Write the lock as the walk has it so far.
-
-        The resolve walk isn't finished yet.
-        """
-        Lockfile(locks=[self.lock]).write(self.get_pending_lock_path())
-
     def make_dependency_resolution_store(self, dep):
         """Make the store of what a dependency's own resolve left behind."""
         return resolution_store.ResolutionStore(
@@ -670,50 +749,24 @@ class Context:
         )
 
     def get_dependency_lock_path(self, dep):
-        """Get where a dependency's own resolve wrote its lock."""
+        """
+        Get where a dependency writes its own lock, when it resolves.
+
+        It's a finished / complete lock that only corresponds to what the dependency
+        knows about its subtree.
+        """
         return self.make_dependency_resolution_store(dep).lock_path
 
-    def merge_dependency_lock(self, dep):
+    def get_dependency_pending_lock_path(self, dep):
         """
-        Fold what a dependency's resolve produced into this project's lock.
+        Get where a dependency finds the lock handed by the parent, when it resolves.
+
+        It's an unfinished / pending lock that contains all of what the parent knows
+        about the tree before running the resolve step on the dependency.
         """
-        # Read the dependency's lock.
+        return self.make_dependency_resolution_store(dep).pending_lock_path
 
-        path = self.get_dependency_lock_path(dep)
-        if not os.path.isfile(path):
-            raise RuntimeError(
-                "{} resolved and left no lock at {}".format(
-                    dep.get_display_name(), path
-                )
-            )
-        handed = Lockfile.read(path)
-        dependency_lock = handed.locks[0]
-
-        # Merge the dependency's dependencies in the project's lock.
-
-        self.lock.merge(dependency_lock)
-
-        # Fold what the overrides changed below.
-
-        self.get_overrides_record().merge(
-            self.make_dependency_resolution_store(dep).read_overrides_record()
-        )
-
-        # Add the dependency itself to the lock.
-
-        self.lock.add(
-            self.make_lock_entry(
-                dep,
-                dependencies=dependency_lock.dependencies,
-                conditioned_on=sorted(dependency_lock.resolved_for.keys()),
-            )
-        )
-
-        # Save the pending lock
-
-        self.write_pending_lock()
-
-    def save_resolved_dependencies(self):
+    def save_lock(self):
         """
         Write the lock matching this context, once the recursive resolve is over.
 
@@ -725,16 +778,37 @@ class Context:
         A lock in the lock file asserts that the resolution succeeded for a given
         context. Therefore a resolve that failed leaves none of its own.
         """
-        if self.lock is None:
+        if self.working_lock is None:
             return
+
+        # At this moment, the working lock is expected to contain up-to-date data with
+        # what this resolve step had to look up.
 
         # Create the current context for the lock.
 
         context = self.make_lock_context()
 
-        # Record the effective conditions met for the current lock, given the context.
+        # List the dependencies of the current project, all resolved by now.
 
-        self.lock.settle_resolved_for(context, self.list_fields_in_conditions())
+        dependencies = self.working_lock.list_resolving_arrows()
+
+        # List the condition fields "in scope" of what is resolved on the current
+        # project.
+        #
+        # "in scope": Because the root project doesn't have the same scope as its
+        # dependencies. Dependencies are only focused on what they export.
+
+        condition_fields = self.list_condition_fields_in_scope()
+
+        # Extract the lock for the current project from the working lock.
+        #
+        # Only resolved dependencies can safely be extracted here.
+
+        self.lock = self.working_lock.extract_lock_from(
+            dependencies,
+            context,
+            condition_fields,
+        )
 
         # Compute the "built" field of each entry, where the build will sit in cache.
 
@@ -745,11 +819,6 @@ class Context:
         held = self.read_lock_file()
         held.record(self.lock, context)
         held.write(self.get_lock_path())
-
-        # Remove any pending lock for this context.
-
-        if os.path.exists(self.get_pending_lock_path()):
-            os.remove(self.get_pending_lock_path())
 
         # Record what the overrides changed.
 
@@ -782,10 +851,12 @@ class Context:
         build profile's, so a build profile is never stamped older than what it holds.
         """
         entry_id = self.make_requested_build_for(dep).id
-        below = self.lock.subtree(entry_id, condition.make_context_values(self))
-        resolution_store.ResolutionStore(
+        subtree = self.lock.subtree(entry_id, condition.make_context_values(self))
+        subtree_overrides = self.get_overrides_record().narrow(subtree.entries.keys())
+
+        store = resolution_store.ResolutionStore(
             os.path.join(build_location, resolution_store.GOLEM_DIRNAME)
-        ).write(below, self.get_overrides_record().narrow(below.entries.keys()))
+        ).write(subtree, subtree_overrides)
 
         build_manifest.BuildManifest.create(self.lock.entries[entry_id]).write_to_root(
             build_location
@@ -1586,13 +1657,20 @@ class Context:
                 "--nounicode", action="store_true", default=True, help="Unicode Support"
             )
 
-        # A parent hands its lock down, pending, for a child's resolve to adopt
-        # what the tree above it already settled rather than ask Git again.
         context.add_option(
-            "--lock",
+            "--pending-lock",
             action="store",
             default="",
-            help="Lock of the parent build",
+            help="Pending lock handed down by the parent project to a dependency "
+            "to help resolving it with what's known so far by the parent",
+        )
+
+        context.add_option(
+            "--previous-lock",
+            action="store",
+            default="",
+            help="Previous lock of the root project, in case certain versions must "
+            "be kept (see --only-update-dependencies-regex)",
         )
 
         context.add_option(
@@ -1655,6 +1733,12 @@ class Context:
             help="Disable copy of dependencies' licenses into licenses folder",
         )
 
+        # TODO: We need to be able to select and freeze any fetchable content to
+        # control the resolve fully, not only the version of a dependency. Today, a
+        # newer cookbook or overlay is still fetched, and a directory is copied again
+        # from its origin. Therefore a kept version can still be built differently.
+        # E.g. an option with a regex matched against the source of anything that can
+        # be fetched, to decide whether it can be updated, not just dependencies.
         context.add_option(
             "--only-update-dependencies-regex",
             action="store",
@@ -2002,7 +2086,7 @@ class Context:
         self.context.env = told.environment()
         options.resolved_arch = told.arch
 
-    def environment(self, resolve_dependencies=False):
+    def environment(self, start_resolve=False):
 
         phase = self.get_phase()
         if phase is Phase.CONFIGURE:
@@ -2035,15 +2119,15 @@ class Context:
         # before anything walks project.deps.
         self.imply_dependencies_from_references()
 
-        if resolve_dependencies:
-            self.resolve_dependencies()
+        if start_resolve:
+            self.start_resolve()
         else:
-            self.load_resolved_dependencies()
+            self.load_lock()
 
         self.version.use_reference_hint(self.get_resolved_reference())
 
         manager = get_dependency_manager(self.cache_configuration)
-        for dependency in self.project.deps:
+        for dependency in self.list_dependencies_in_scope():
             cached_resource = manager.update_cached_resource(dependency)
             self.touch_what_a_dependency_uses(dependency, cached_resource)
 
@@ -2381,6 +2465,9 @@ class Context:
                 Context.merge_dependency_requests(kept, dependency)
 
     def use_dep(self, config, dep):
+        """
+        Wire a dependency into a configuration, similarly to what Waf's `use` means.
+        """
         dep_configs = self.read_dep_config_file_list(dep=dep)
 
         for dep_config in dep_configs:
@@ -2628,9 +2715,6 @@ class Context:
                 self.context.options.variant if not dep.variant else dep.variant[0]
             ),
             "--export",
-            "--only-update-dependencies-regex={}".format(
-                self.get_only_update_dependencies_regex()
-            ),
         ]
 
         # The overlays are already layered into one file here; the sub-build gets
@@ -2701,12 +2785,18 @@ class Context:
 
         export_options = path_options + []
 
-        # A resolve runs before the configure and reads no c4che. It reads the
-        # lock, when given, to reuse what has already been settled.
+        # A resolve runs before the configure and reads no c4che.
         if command == "resolve":
             command_options = configure_options + [
-                "--lock={}".format(self.get_pending_lock_path())
+                "--pending-lock={}".format(self.get_dependency_pending_lock_path(dep))
             ]
+            if self.get_only_update_dependencies_regex():
+                command_options += [
+                    "--only-update-dependencies-regex={}".format(
+                        self.get_only_update_dependencies_regex()
+                    ),
+                    "--previous-lock={}".format(self.get_previous_lock_path()),
+                ]
         else:
             helpers.run_task(
                 helpers.make_golem_command("configure") + configure_options,
@@ -3056,16 +3146,13 @@ class Context:
     def has_artifacts(self, command):
         return command in ["build", "export"]
 
-    def dep_command(self, config, dep, command, enable_env):
-        dep.resolve()
+    def dep_command(self, config, dep, command):
+        """
+        Make the build of a dependency ready, then use it.
 
-        # Only the resolve command resolves. A build's pass over the same
-        # configuration asks "resolve" of a dependency too, and there it means
-        # reading what the resolve left, below.
-        if command == "resolve" and self.deps_resolve:
-            self.resolve_dependency(dep)
-            return
-
+        Only the command "build" builds what is missing. Any other refuses a dependency
+        whose export is missing.
+        """
         self.make_dep_build_ready(dep, command)
         self.use_dep(config, dep)
 
@@ -3203,24 +3290,59 @@ class Context:
             and (not are_headers_available or not are_artifacts_availables),
         )
 
-    def resolve_dependency(self, dep):
+    def resolve_subtree(self, dep):
         """
-        Run a dependency's resolve, and fold its lock into this project's lock.
+        Resolve the subtree of a dependency, and complete its entry in the working
+        lock.
 
-        Cache invocations to only run once per distince ask.
+        To do so, a resolve is run on the dependency, from a pending lock made for it.
+        What the dependency resolved in its own complete lock is read back to merge it
+        into the working lock.
         """
-        invocation = Context.make_dep_invocation_key(dep)
-        if invocation in self.deps_to_resolve:
+        entry_id = self.make_requested_build_for(dep).id
+        if not self.working_lock.entry(entry_id).state:
+            # State is complete, nothing to do
             return
+
+        # Hand down a pending lock made for the dependency, and run its resolve.
+
+        Lockfile(locks=[self.working_lock.make_pending_lock(entry_id)]).write(
+            self.get_dependency_pending_lock_path(dep), is_pending=True
+        )
         self.run_dep_command(dep, "resolve")
-        self.deps_to_resolve.append(invocation)
-        self.merge_dependency_lock(dep)
 
-    def export_dependency(self, config, dep):
-        self.dep_command(config, dep, "export", True)
+        # Read the complete lock the dependency made.
 
-    def link_dependency(self, config, dep):
-        self.dep_command(config, dep, "build", True)
+        path = self.get_dependency_lock_path(dep)
+        if not os.path.isfile(path):
+            raise RuntimeError(
+                "{} resolved and left no lock at {}".format(
+                    dep.get_display_name(), path
+                )
+            )
+        dependency_lock = Lockfile.read(path).locks[0]
+
+        # Merge the subtree of the dependency.
+
+        self.working_lock.merge(dependency_lock)
+
+        # Merge what the overrides changed in the subtree.
+
+        self.get_overrides_record().merge(
+            self.make_dependency_resolution_store(dep).read_overrides_record()
+        )
+
+        # Make the complete entry of the dependency itself.
+
+        dependency_entry = self.make_lock_entry(
+            dep,
+            dependencies=dependency_lock.dependencies,
+            conditioned_on=sorted(dependency_lock.resolved_for.keys()),
+        )
+
+        # Merge the complete entry of the dependency in the working lock.
+
+        self.working_lock.merge_entry(dependency_entry)
 
     def get_build_path(self):
         return self.make_golem_path("obj")
@@ -3245,20 +3367,24 @@ class Context:
         return self.make_output_path(".")
 
     def recursively_link_dependencies(self, config):
-        self.recursively_apply_to_deps(config, self.link_dependency)
+        def callback(config, dep):
+            dep.build(self, config)
+
+        self.recursively_apply_to_deps(config, callback)
 
     def recursively_apply_to_deps(self, config, callback):
-        # `deps_linked` is local to this call, and it has to stay that way. Each caller
-        # walks a different configuration (one per task, one per target, etc.) and
-        # `dep_command` ends in `use_dep(config, dep)`, which merges the dependency's
-        # exported configuration into that one.
+        # `deps_linked` is local to this call, because each caller walks a different
+        # configuration (one per task, one per target, etc.) and `dep_command` ends
+        # in `use_dep(config, dep)`, which merges the dependency's exported
+        # configuration into the `config` passed as argument.
         #
-        # A dependency two tasks name is therefore walked twice, and the costly halves
-        # are already spared. `deps_to_resolve` holds the invocation key, so the
-        # sub-invocation runs once, and a build finds the headers and the artifacts in
-        # place and skips.
+        # This indeed makes it so that a dependency is walked twice when used by two
+        # tasks. But this doesn't cause much harm, since a build finds the headers
+        # and the artifacts in place and skips.
         #
-        # What repeats is the checking. Not worth deduping for now.
+        # And the resolve step isn't using this piece anyway.
+        #
+        # So, only the checking repeats, but it's not worth deduping for now.
         deps_linked = []
         deps_count = 0
         while len(self.project.deps) != deps_count:
@@ -5352,17 +5478,22 @@ class Context:
             variant=self.variant(dep),
         )
 
-    def gather_dependency_references(self):
+    def gather_dependency_references(self, definitions):
         """
-        Every `deps=` entry this project holds, once each.
+        Gather every `deps=` entry found in the given definitions, once each.
 
-        Read from the merged configurations, so a reference written inside a
-        `when(...)` is seen exactly where that condition holds.
+        Read from the merged configurations, to only gather the references valid for
+        the current context (i.e. taking into account when(...) statements).
+
+        The configuration files of the project are merged too, as they are for a build.
         """
         references = []
+        configuration_files = self.project.read_configurations(self)
 
-        for definition in self.project.definitions + self.project.exports:
-            references += definition.merge_configs(self).deps
+        for definition in definitions:
+            config = definition.merge_configs(self)
+            config.merge(context=self, configs=configuration_files)
+            references += config.deps
 
         return helpers.filter_unique(references)
 
@@ -5371,7 +5502,9 @@ class Context:
         Declare a dependency for every `deps=` entry without a matching dependency.
         """
         for reference in dependency_reference.find_references_to_imply(
-            self.gather_dependency_references(),
+            self.gather_dependency_references(
+                self.project.definitions + self.project.exports
+            ),
             self.project.deps,
             self.get_origin_dir(),
         ):
@@ -5698,7 +5831,7 @@ class Context:
         config = configs[target.name]
 
         def callback(config, dep):
-            dep.configure(self, config)
+            dep.use_export(self, config)
 
         self.recursively_apply_to_deps(config, callback)
 
@@ -5708,7 +5841,7 @@ class Context:
             config = configs[target.name]
 
             def callback(config, dep):
-                dep.configure(self, config)
+                dep.use_export(self, config)
 
             self.recursively_apply_to_deps(config, callback)
 
@@ -5768,6 +5901,28 @@ class Context:
             for definition in self.project.definitions
         }
 
+    def refuse_invalid_targets(self):
+        """
+        Refuse targets the project cannot build, and unknown selected targets and
+        exports.
+        """
+        targets_by_definition = self.map_targets_by_definition()
+
+        self.refuse_duplicates_among_targets(targets_by_definition)
+        self.refuse_an_export_with_no_declared_library()
+        self.refuse_an_export_target_no_library_builds()
+
+        self.refuse_unknown_names(
+            self.list_selected_exports(),
+            [export.name for export in self.project.exports],
+            "export",
+        )
+        self.refuse_unknown_names(
+            self.list_selected_targets(),
+            helpers.filter_unique(sum(targets_by_definition.values(), [])),
+            "target",
+        )
+
     def resolve_selected_targets(self):
         """
         Resolve the selected targets from the selections and from the options.
@@ -5781,23 +5936,17 @@ class Context:
 
         Answers what the project holds.
         """
+        self.refuse_invalid_targets()
+
         selected_exports = self.list_selected_exports()
         selected_targets = self.list_selected_targets()
-
-        targets_by_definition = self.map_targets_by_definition()
-
-        # The targets are merged by the time anything asks, so this is where a
-        # project is held to its shape.
-        self.refuse_duplicates_among_targets(targets_by_definition)
-        self.refuse_an_export_with_no_declared_library()
-        self.refuse_an_export_target_no_library_builds()
 
         # A consumer selecting nothing is answered with the defaults. And it adds to
         # what the other consumers selected.
         from_defaults = []
         if self.has_an_empty_selection() or not (selected_exports or selected_targets):
             wanted = self.narrow_to_default_exports(
-                [definition.name for definition in self.project.definitions]
+                [definition.name for definition in self.list_definitions_in_scope()]
             )
 
             from_defaults = [
@@ -5806,15 +5955,6 @@ class Context:
                 if definition.name in wanted
                 for target in self.get_targets_from_task(definition)
             ]
-
-        self.refuse_unknown_names(
-            selected_exports, [export.name for export in self.project.exports], "export"
-        )
-        self.refuse_unknown_names(
-            selected_targets,
-            helpers.filter_unique(sum(targets_by_definition.values(), [])),
-            "target",
-        )
 
         return helpers.filter_unique(
             from_defaults
@@ -6152,7 +6292,7 @@ class Context:
     def process_external_deps(self, config):
         def callback(config, dep):
             if not self.deps_build:
-                dep.configure(self, config)
+                dep.use_export(self, config)
             else:
                 dep.build(self, config)
 
@@ -6355,7 +6495,7 @@ class Context:
 
                 if candidate_path:
                     new_path = candidate_path
-                # A path no cache holds keeps its prefix, deliberately. The
+                # A path no cache contains keeps its prefix, deliberately. The
                 # resource may have been purged since the configuration was
                 # written, or written against cache locations this project does
                 # not list. Downstream reads that as an artifact that is not
@@ -6453,10 +6593,14 @@ class Context:
                     targets_done.append(target.name)
         return targets
 
-    def resolve_recursively(self):
-        task_targets_list = self.get_tasks_and_targets_to_process()
-        for task, targets_to_process in task_targets_list:
-            self.iterate_over_task(task=task, targets_to_process=targets_to_process)
+    def resolve_subtrees(self):
+        """
+        Resolve every dependency in scope, each resolving its own dependencies.
+        """
+        self.refuse_invalid_targets()
+
+        for dep in self.list_dependencies_in_scope():
+            self.resolve_subtree(dep)
 
     def write_exports(self):
         """
