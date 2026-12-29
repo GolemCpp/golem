@@ -93,6 +93,9 @@ def apply_overrides(overrides, dependencies):
     override sets are written, so it patches a dependency rather than replacing
     it.
 
+    The version asked by the project is kept aside when it is replaced, because the
+    `deps=` entries still ask for it. (see `Dependency.declared_version`)
+
     Report the changes applied on each dependency.
     """
     changed = []
@@ -109,6 +112,8 @@ def apply_overrides(overrides, dependencies):
                 if not value or value == held:
                     continue
                 effect[member] = (held, value)
+                if member == "version":
+                    dependency.version_before_override = held
                 setattr(dependency, member, value)
 
             if effect:

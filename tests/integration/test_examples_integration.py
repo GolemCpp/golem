@@ -714,6 +714,63 @@ def test_a_reused_dependency_keeps_the_record_of_its_overrides(example_tmp_path)
     assert effect["id"] == resolved_clock["id"]
 
 
+def test_an_overridden_dependency_only_written_in_deps_is_locked_and_used(
+    example_tmp_path,
+):
+    # The root and the inner both write the timer in `deps=` only, with a version, and
+    # an override replaces that version.
+    require_cxx_compiler()
+
+    repositories = example_tmp_path / "repositories"
+    timer = make_repository(repositories, "timer")
+    release(timer, "v1.1.0")
+    inner = make_repository(repositories, "inner")
+    asked = "git+" + timer.as_uri() + "#^1.0.0"
+    (inner / "golemfile.py").write_text(
+        "def configure(project):\n"
+        f'    project.library(name="inner", source=["src"], deps=["{asked}"])\n',
+        encoding="utf-8",
+    )
+    run_git(inner, "add", "--all")
+    release(inner, "v1.1.0")
+
+    project_dir = copy_example_project("lock", example_tmp_path)
+    cache_dir = example_tmp_path / "cache"
+    used = [f"git+{inner.as_uri()}", asked]
+    (project_dir / "golemfile.py").write_text(
+        "def configure(project):\n"
+        f'    project.program(name="hello", source=["src"], deps={used})\n',
+        encoding="utf-8",
+    )
+    (project_dir / "src" / "main.cpp").write_text(
+        "extern int timer;\nint main() { return timer; }\n", encoding="utf-8"
+    )
+    override = {"repository": timer.as_uri(), "version": "1.0.0"}
+    (project_dir / "overrides.json").write_text(json.dumps([override]), "utf-8")
+
+    run_golem(
+        project_dir,
+        cache_dir,
+        "configure",
+        "--variant=debug",
+        "--link=static",
+        "--overrides-configuration=overrides.json",
+    )
+    run_golem(project_dir, cache_dir, "resolve")
+    run_golem(project_dir, cache_dir, "dependencies")
+    run_golem(project_dir, cache_dir, "build")
+
+    (lock,) = read_locks(project_dir)
+    entries = {
+        entry["request"]["location"].rsplit("/", 1)[-1]: entry
+        for entry in lock["entries"]
+    }
+    assert set(entries) == {"inner", "timer#1.0.0"}
+    locked_timer = entries["timer#1.0.0"]
+    assert locked_timer["resolved"]["version"]["reference"] == "v1.0.0"
+    assert arrow_ids(entries["inner"]["dependencies"]) == [locked_timer["id"]]
+
+
 def test_modules_example_resolves_dependencies_builds_and_runs_named_modules(
     example_tmp_path,
 ):

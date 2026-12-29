@@ -114,7 +114,7 @@ def refuse_a_contradicted_version(reference, dep):
     raise RuntimeError(
         "'{}' asks for version '{}' of a dependency declared at '{}'. The "
         "versions are not matching.".format(
-            reference.text, reference.version, dep.version or "no version"
+            reference.text, reference.version, dep.declared_version() or "no version"
         )
     )
 
@@ -160,7 +160,7 @@ def find_dependency_referred_to(text, dependencies, project_directory):
     # An entry naming a version of a declaration asking for another is a
     # contradiction rather than a second dependency.
     if reference.version and not matches[0].implicit:
-        if reference.version != matches[0].version:
+        if reference.version != matches[0].declared_version():
             refuse_a_contradicted_version(reference, matches[0])
 
     return matches[0]

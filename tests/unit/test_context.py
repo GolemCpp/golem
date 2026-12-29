@@ -46,6 +46,7 @@ from golemcpp.golem.lockfile import Lockfile
 from golemcpp.golem.overrides_record import OverrideEffect
 from golemcpp.golem.overrides_record import OverridesRecord
 from golemcpp.golem import build_manifest
+from golemcpp.golem import overrides
 from golemcpp.golem import overrides_record
 from golemcpp.golem.build_profile import BuildProfile
 from golemcpp.golem.requested_build import RequestedBuild
@@ -2803,6 +2804,23 @@ def test_only_what_a_dependency_exports_is_in_scope(tmp_path):
 
     assert names_in_scope(context) == ["for-library", "for-export"]
     assert context.list_condition_fields_in_scope() == ["osystem", "variant"]
+
+
+def test_a_dependency_stays_in_scope_when_its_version_is_overridden(tmp_path):
+    # It is only written in `deps=`, with the version that the override replaces.
+    context = make_scoped_context(tmp_path, is_root=False)
+    url = "https://host/implied.git"
+    context.project.library(name="other", deps=[url + "#^1.0.0"])
+    context.project.normalize()
+    context.imply_dependencies_from_references()
+    override = Dependency(repository=url, version="2.0.0")
+    override.update_source(str(tmp_path))
+    before = context.list_dependencies_in_scope()
+
+    overrides.apply_overrides([override], before)
+
+    assert before[-1].implicit and before[-1].version == "2.0.0"
+    assert context.list_dependencies_in_scope() == before
 
 
 @pytest.mark.parametrize("is_root", [True, False])
