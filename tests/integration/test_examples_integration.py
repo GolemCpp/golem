@@ -871,7 +871,7 @@ def test_a_dependency_is_named_by_the_recipe_saying_where_it_is(example_tmp_path
     # `@json` is one rung: only what the recipe declares says where json is.
     rewrite_project_file(
         project_dir,
-        ('repository="https://github.com/nlohmann/json.git"', 'location="@json"'),
+        ("https://github.com/nlohmann/json.git#^3.0.0", "@json#^3.0.0"),
     )
 
     run_golem(project_dir, cache_dir, "configure", "--variant=debug")
@@ -912,8 +912,17 @@ def test_a_dependency_is_labelled_by_the_consumer_and_built_by_its_import(
     # it is what the sub-invocation is asked to build.
     rewrite_project_file(
         project_dir,
-        ('name="json"', 'name="blob", imports="json"'),
-        ('deps=["json", "gsl"]', 'deps=["blob", "gsl"]'),
+        ("https://github.com/nlohmann/json.git#^3.0.0", "blob"),
+        (
+            "def configure(project):\n",
+            "def configure(project):\n"
+            "    project.dependency(\n"
+            "        name='blob',\n"
+            "        imports='json',\n"
+            "        repository='https://github.com/nlohmann/json.git',\n"
+            "        version='^3.0.0',\n"
+            "    )\n",
+        ),
     )
 
     run_golem(project_dir, cache_dir, "configure", "--variant=debug")
