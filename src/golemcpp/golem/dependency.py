@@ -342,9 +342,9 @@ class Dependency(Configuration):
 
         return reference.is_asking_for_the_source(identity)
 
-    def settle_from_recipe(self, identity, recipe):
+    def resolve_source_from_recipe(self, identity, recipe):
         """
-        Settle the locator and kind from the recipe's manifest
+        Resolve the locator and the kind from the recipe's manifest.
         """
         # The view refuses a recipe naming no locator at all.
         recipe.require_locators()

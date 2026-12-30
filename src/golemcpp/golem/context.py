@@ -264,9 +264,11 @@ class Context:
 
         print("Found " + self.get_lock_path())
 
-        # Settle what the dependencies hold by using the overrides and the cookbooks
+        # Find the source of the identities first, because an override is matched by the
+        # source of a dependency
 
-        self.settle_declarations()
+        self.resolve_identity_sources()
+        self.apply_overrides()
 
         # Read the lock
 
@@ -285,14 +287,15 @@ class Context:
             # it prevents matching an unrelated resolution.
             entry = self.lock.entries.get(self.make_requested_build_for(dependency).id)
             resolved = entry.resolved if entry else None
-            self.settle_dependency(dependency, resolved, report=Logs.info)
+            self.reuse_locked_resolution(dependency, resolved, report=Logs.info)
 
-    def settle_dependency_identities(self):
+    def resolve_identity_sources(self):
         """
-        Settle where each dependency written as an identity comes from.
+        Resolve the source of each dependency written as an identity.
 
-        Cookbooks are where the information is. So they are made available here, either
-        fetched or read out, depending on if at resolve time.
+        Cookbooks are where the information is. So they are made available here. A
+        resolve fetches them, which can access the network. Any other command reads them
+        out of the cache.
         """
         declared = [
             dep
@@ -310,7 +313,7 @@ class Context:
 
             # Quietly, since the line below names the source, and the
             # sub-invocation configuring the dependency names the recipe.
-            dependency.settle_from_recipe(
+            dependency.resolve_source_from_recipe(
                 identity, resolver.resolve(identity, report=False)
             )
 
@@ -335,9 +338,11 @@ class Context:
         """
         Logs.info("Resolving versions of required dependencies")
 
-        # Settle what the dependencies hold by using the overrides and the cookbooks
+        # Find the source of the identities first, because an override is matched by the
+        # source of a dependency
 
-        self.settle_declarations()
+        self.resolve_identity_sources()
+        self.apply_overrides()
 
         # Load what is already known:
         # - a pending lock handed by the parent, if resolving a dependency
@@ -374,21 +379,19 @@ class Context:
             self.make_dependency_arrow(dependency) for dependency in in_scope
         )
 
-    def settle_declarations(self):
+    def apply_overrides(self):
         """
-        Settle every declaration in scope from what it asks, before a lock is paired
-        with it.
+        Apply the overrides on what each dependency in scope asks, e.g. its version.
 
-        An override rewrites a request, therefore it is applied before an identity
-        is settled.
+        An override is matched by the source of a dependency, therefore the source has
+        to be resolved already. And an override changes the request, therefore it has to
+        be applied before looking the request up in a lock.
         """
         overrides_configuration = self.load_overrides_configuration()
         if overrides_configuration:
             self.overrides_changes = overrides.apply_overrides(
                 overrides_configuration, self.list_dependencies_in_scope()
             )
-
-        self.settle_dependency_identities()
 
     def make_resolution_store(self):
         """Make the store of what this build was resolved against."""
@@ -597,9 +600,11 @@ class Context:
         ]
         self.cached_cookbooks = manager.make_available_all(cookbooks, fetch=fetch)
 
-    def settle_dependency(self, dependency, resolution, report=Logs.debug):
+    def reuse_locked_resolution(self, dependency, resolution, report=Logs.debug):
         """
-        Settle the dependency on the given resolution, and report.
+        Reuse the resolution that a lock holds for the dependency, and report.
+
+        The resolution holds the version and the recipe.
         """
         if resolution is None:
             Logs.info("{}: not in the lock".format(dependency.get_display_name()))

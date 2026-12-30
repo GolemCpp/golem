@@ -2876,6 +2876,72 @@ def test_no_selection_narrows_the_scope(tmp_path, is_root):
     assert names_in_scope(context) == whole
 
 
+def make_overridden_identity_context(tmp_path, monkeypatch):
+    """
+    Make a context whose only dependency is written as an identity, with an override
+    written with the URL that the recipe gives.
+    """
+    url = "https://host/json.git"
+    context = make_scoped_context(tmp_path, is_root=True)
+    context.project.deps = []
+    context.project.dependency(name="json", location="@json", version="^3.0.0")
+    context.overrides_changes = []
+    context.make_cookbooks_available = lambda: None
+    context.cached_cookbooks = []
+    recipe = SimpleNamespace(
+        require_locators=lambda: None,
+        locator_for=lambda identity: url,
+        served_by=SimpleNamespace(cookbook=SimpleNamespace(cache_key="cookbook")),
+    )
+    monkeypatch.setattr(
+        golem_context,
+        "RecipeResolver",
+        lambda cookbooks: SimpleNamespace(resolve=lambda identity, report: recipe),
+    )
+    monkeypatch.setattr(golem_context.Logs, "info", lambda message: None)
+    monkeypatch.setattr(golem_context.Logs, "debug", lambda message: None)
+    override = Dependency(repository=url, version="3.10.0")
+    override.update_source(str(tmp_path))
+    context.load_overrides_configuration = lambda: [override]
+    return context
+
+
+def test_a_resolve_overrides_a_dependency_written_as_an_identity(tmp_path, monkeypatch):
+    context = make_overridden_identity_context(tmp_path, monkeypatch)
+    context.load_pending_lock = Lock
+    context.load_kept_lock = Lock
+    context.forget_lock = lambda: None
+    context.reuse_or_resolve_version = lambda dependency, kept_lock: None
+
+    context.start_resolve()
+
+    (entry,) = context.working_lock.entries.values()
+    assert entry.request.location == "@json#3.10.0"
+    assert entry.resolved.locator == "https://host/json.git"
+
+
+def test_a_lock_is_read_with_the_override_of_an_identity(tmp_path, monkeypatch):
+    context = make_overridden_identity_context(tmp_path, monkeypatch)
+    lock_path = tmp_path / "golemfile.lock"
+    lock_path.touch()
+    context.lock = None
+    context.get_lock_path = lambda: str(lock_path)
+    request = RequestedBuild(
+        location="@json#3.10.0",
+        link="shared",
+        runtime_link="shared",
+        runtime_variant="debug",
+        variant="debug",
+    )
+    locked = LockEntry(request=request, resolved=make_adopted_resolution("v3.10.0"))
+    context.read_lock_for_this_context = lambda: Lock(entries={locked.id: locked})
+
+    context.load_lock()
+
+    (dependency,) = context.project.deps
+    assert dependency.resolved.version.reference == "v3.10.0"
+
+
 def test_a_resolve_reaches_every_dependency_in_scope_once(tmp_path):
     context = make_scoped_context(tmp_path, is_root=False)
     reached = []
@@ -3283,7 +3349,7 @@ def test_a_request_the_lock_does_not_hold_stays_unresolved(monkeypatch):
         golem_context.Logs, "info", lambda message: reported.append(message)
     )
 
-    make_settling_context().settle_dependency(dependency, None)
+    make_settling_context().reuse_locked_resolution(dependency, None)
 
     assert queried == []
     assert not dependency.resolved.version
