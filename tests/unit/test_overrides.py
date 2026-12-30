@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from golemcpp.golem.dependency import Dependency
 from golemcpp.golem.overrides import apply_overrides
 from golemcpp.golem.overrides import merge_overrides
@@ -56,6 +58,30 @@ def test_write_overrides_round_trips_through_read_overrides(tmp_path):
     assert [override.repository for override in reread] == ["https://host/json.git"]
     assert reread[0].version == "^3.0.0"
     assert reread[0].shallow is True
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        {"location": "mylib"},
+        {"directory": "mylib"},
+        {"location": "git+myrepo#^1.0.0"},
+        {"repository": "myrepo"},
+        {"location": "https://host/json.git#^1.0.0"},
+    ],
+)
+def test_written_overrides_name_the_same_source_from_anywhere(tmp_path, written):
+    (tmp_path / "mylib").mkdir()
+    (tmp_path / "myrepo" / ".git").mkdir(parents=True)
+    path = write_configuration(tmp_path, [written])
+    (override,) = merge_overrides([read_overrides(path, str(tmp_path))])
+
+    elsewhere = write_overrides([override], str(tmp_path / "build" / "overrides.json"))
+    (reread,) = read_overrides(elsewhere, str(tmp_path / "elsewhere"))
+
+    assert reread.get_source_location() == override.get_source_location()
+    assert reread.resolved.kind == override.resolved.kind
+    assert reread.version == override.version
 
 
 def test_write_overrides_creates_the_directory_it_writes_into(tmp_path):

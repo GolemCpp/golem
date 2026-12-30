@@ -9,7 +9,10 @@ def configure(project):
 
     project.export(name="mylib", includes=["mylib/include"], defines=["FOO_API_IMPORT"])
 
-    # Here we use @json to refer to the recipe declared in the cookbook living beside
-    # this project. But the default cookbook has an equivalent recipe reachable with
-    # @json@nlohmann.
+    # @json is the identity of a source. Golem looks for a recipe with that name in a
+    # cookbook, and the recipe gives the URL of the repository and how to build it.
+    #
+    # The cookbook is ../cookbook here, as set in .golem/config.json. Without this
+    # setting, it is Golem's default one, https://github.com/GolemCpp/recipes, where the
+    # equivalent recipe is reachable with @json@nlohmann.
     project.program(name="hello-minimal", source=["src"], use=["mylib"], deps=["@json"])

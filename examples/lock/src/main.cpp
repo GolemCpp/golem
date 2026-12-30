@@ -4,7 +4,7 @@
 int main()
 {
     sources::logger::log("hello from the logger");
-    sources::metrics::count("requests", 42);
+    sources::metrics::count("requests", 1042);
 
     return 0;
 }

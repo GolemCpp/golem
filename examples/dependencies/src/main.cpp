@@ -1,5 +1,6 @@
 #include <iostream>
 
+#include <gsl/gsl>
 #include <nlohmann/json.hpp>
 
 struct vector3d
@@ -14,6 +15,8 @@ struct vector3d
 int main()
 {
 	vector3d vec { 1, 2, 3 };
+
+	Expects(vec.x > 0);
 
 	std::cout << nlohmann::json(vec).dump(4) << std::endl;
 

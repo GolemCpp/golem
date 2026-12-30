@@ -363,7 +363,7 @@ def settled_from_identity(location, recipe):
     """A dependency written as an identity, read and then looked up."""
     dependency = Dependency(name="boost", location=location)
     dependency.update_source("/proj", identity_allowed=True)
-    dependency.settle_from_recipe(dependency.declared_identity(), recipe)
+    dependency.resolve_source_from_recipe(dependency.declared_identity(), recipe)
     return dependency
 
 
@@ -432,7 +432,7 @@ def test_a_recipe_the_identity_contradicts_is_refused():
     dependency.update_source("/proj", identity_allowed=True)
 
     with pytest.raises(RuntimeError, match="@boost@somefork@github.com"):
-        dependency.settle_from_recipe(
+        dependency.resolve_source_from_recipe(
             dependency.declared_identity(), make_recipe(BOOST_LOCATOR)
         )
 
@@ -444,7 +444,9 @@ def test_a_recipe_naming_no_locator_cannot_be_used_as_a_location():
     dependency.update_source("/proj", identity_allowed=True)
 
     with pytest.raises(RuntimeError, match="names no locator"):
-        dependency.settle_from_recipe(dependency.declared_identity(), make_recipe(""))
+        dependency.resolve_source_from_recipe(
+            dependency.declared_identity(), make_recipe("")
+        )
 
 
 GITLAB_LOCATOR = "https://gitlab.com/boostorg/boost.git"
@@ -483,7 +485,7 @@ def test_a_refusal_names_every_locator_the_recipe_was_asked_about():
     dependency.update_source("/proj", identity_allowed=True)
 
     with pytest.raises(RuntimeError) as refusal:
-        dependency.settle_from_recipe(dependency.declared_identity(), recipe)
+        dependency.resolve_source_from_recipe(dependency.declared_identity(), recipe)
 
     # With what each one composes, so a reader compares them with what was
     # asked for rather than composing them by eye.

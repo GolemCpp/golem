@@ -50,7 +50,6 @@ def export(context):
 def resolve(context):
     ctx = get_context(context)
 
-    ctx.deps_to_resolve = []
     ctx.deps_resolve = True
 
     # This is the command that fills the cache, so it is the one allowed to
@@ -65,16 +64,16 @@ def resolve(context):
             ctx.make_golem_path(advertisement_store.DIRECTORY_NAME)
         ),
     ):
-        ctx.environment(resolve_dependencies=True)
+        ctx.environment(start_resolve=True)
 
         # Disable targets as there is no task generator associated with this command for the moment
         ctx.context.targets = None
 
-        ctx.resolve_recursively()
+        ctx.resolve_subtrees()
 
         # Every source is fetched by now, so every recipe that served one is
         # known and the lock can be written complete.
-        ctx.save_resolved_dependencies()
+        ctx.save_lock()
 
 
 def package(context):

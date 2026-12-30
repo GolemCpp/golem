@@ -60,10 +60,11 @@ Have a look at the full example in [examples/minimal](/examples/minimal).
 - [examples/advanced](/examples/advanced) - Customize and force dependency options.
 - [examples/cache](/examples/cache) - Control cache directories and cache resolution policy.
 - [examples/conditions](/examples/conditions) - Build with platform-aware conditions in the project file.
+- [examples/conflict-cycle](/examples/conflict-cycle) - See how a cycle between dependencies is refused.
 - [examples/cppfront](/examples/cppfront) - Basic cppfront program.
 - [examples/dependencies](/examples/dependencies) - Override resolved dependency versions with `overrides.json`.
 - [examples/hello](/examples/hello) - Smallest Hello World program.
-- [examples/lock](/examples/lock) - Resolve a deep dependency tree with a diamond and read it in the lock file.
+- [examples/lock](/examples/lock) - Resolve a deep dependency tree with a diamond and an override.
 - [examples/minimal](/examples/minimal) - Basic library plus program with a dependency.
 - [examples/modules](/examples/modules) - Basic library plus program with a dependency using C++ modules.
 - [examples/package](/examples/package) - Build and package a Qt application.

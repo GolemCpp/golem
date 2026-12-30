@@ -2,6 +2,7 @@ import pytest
 
 from golemcpp.golem import dependency_reference
 from golemcpp.golem.dependency import Dependency
+from golemcpp.golem.overrides import apply_overrides
 from golemcpp.golem.source_id import SourceId
 
 
@@ -153,6 +154,47 @@ def test_a_reference_contradicting_a_declared_version_is_refused():
 
     assert "^1.87.0" in str(refusal.value)
     assert "^1.80.0" in str(refusal.value)
+
+
+def override_version(dependency, version):
+    override = declare(repository="https://host/json.git", version=version)
+    apply_overrides([override], [dependency])
+    assert dependency.version == version
+
+
+@pytest.mark.parametrize(
+    "text, implicit",
+    [
+        ("https://host/json.git#^1.0.0", True),
+        ("https://host/json.git#^1.0.0", False),
+        ("https://host/json.git", False),
+    ],
+)
+def test_a_reference_reaches_a_dependency_whose_version_is_overridden(text, implicit):
+    dependency = declare(location="https://host/json.git#^1.0.0")
+    dependency.implicit = implicit
+
+    override_version(dependency, "2.0.0")
+
+    assert find(text, dependency) is dependency
+
+
+def test_a_reference_without_a_version_reaches_an_implied_overridden_dependency():
+    dependency = declare(location="https://host/json.git")
+    dependency.implicit = True
+
+    override_version(dependency, "2.0.0")
+
+    assert find("https://host/json.git", dependency) is dependency
+
+
+def test_a_reference_is_never_compared_with_the_version_of_an_override():
+    dependency = declare(location="https://host/json.git#^1.0.0")
+
+    override_version(dependency, "2.0.0")
+
+    with pytest.raises(RuntimeError, match=r"declared at '\^1.0.0'"):
+        find("https://host/json.git#2.0.0", dependency)
 
 
 def test_an_entry_no_declaration_refers_to_is_implied():

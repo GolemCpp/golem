@@ -83,6 +83,9 @@ class Dependency(Configuration):
         self.directory = "" if directory is None else directory
         self.validate_source()
         self.version = "" if version is None else version
+        # The version the project asked, when an override replaced it. None otherwise.
+        # (see `declared_version`)
+        self.version_before_override = None
         self.version_regex = "" if version_regex is None else version_regex
         self.resolved = DependencyResolution()
         self.shallow = shallow
@@ -279,6 +282,15 @@ class Dependency(Configuration):
         """
         return bool(self.location) and source_location.names_an_identity(self.location)
 
+    def declared_version(self):
+        """
+        Get the version asked by the project, whatever an override replaced it with.
+        """
+        if self.version_before_override is not None:
+            return self.version_before_override
+
+        return self.version
+
     def declared_identity(self):
         """
         The identity this dependency's source corresponds to.
@@ -309,8 +321,8 @@ class Dependency(Configuration):
 
         If the dependency has a name, attempt to match it first.
 
-        If the dependency is **implied**, attempt to match its identity and version to
-        the whole reference.
+        If the dependency is **implied**, attempt to match its identity and declared
+        version to the whole reference.
 
         If the dependency is **declared**, test the reference is a rung of its identity.
         """
@@ -323,13 +335,16 @@ class Dependency(Configuration):
             return False
 
         if self.implicit:
-            return reference.identity == identity and reference.version == self.version
+            return (
+                reference.identity == identity
+                and reference.version == self.declared_version()
+            )
 
         return reference.is_asking_for_the_source(identity)
 
-    def settle_from_recipe(self, identity, recipe):
+    def resolve_source_from_recipe(self, identity, recipe):
         """
-        Settle the locator and kind from the recipe's manifest
+        Resolve the locator and the kind from the recipe's manifest.
         """
         # The view refuses a recipe naming no locator at all.
         recipe.require_locators()
@@ -406,10 +421,12 @@ class Dependency(Configuration):
         )
 
     def build(self, context, config):
-        context.dep_command(config, self, "build", False)
+        """Build what is missing of this dependency, and use it."""
+        context.dep_command(config, self, "build")
 
-    def configure(self, context, config):
-        context.dep_command(config, self, "resolve", False)
+    def use_export(self, context, config):
+        """Use what this dependency exported, and refuse it when that is missing."""
+        context.dep_command(config, self, "use")
 
     RESOLVED_MEMBER = "resolved"
 

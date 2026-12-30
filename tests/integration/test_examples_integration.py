@@ -1,4 +1,8 @@
+import json
+import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -311,8 +315,8 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     locks = read_locks(project_dir)
     assert len(locks) == 1
     lock = locks[0]
-    # Nothing in the tree tests a field, so the lock matches every context.
-    assert lock["resolved_for"] == {}
+    # The recipe of the letters is the only one with a condition.
+    assert list(lock["resolved_for"]) == ["osystem"]
 
     entries = {entry["id"]: entry for entry in lock["entries"]}
     asked = {entry["request"]["location"]: entry["id"] for entry in lock["entries"]}
@@ -321,10 +325,12 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
         "directory+../sources/metrics",
         "directory+../formatter",
         "directory+../clock",
+        "directory+../letters",
+        "git+../../repositories/generated/numbers#^1.0.0",
     }
 
-    # Two declared, four resolved: the formatter and the clock come up through
-    # what the logger and the metrics export.
+    # Two declared, six resolved: the others come up through what the logger and the
+    # metrics export.
     assert set(arrow_ids(lock["dependencies"])) == {
         asked["directory+../sources/logger"],
         asked["directory+../sources/metrics"],
@@ -333,8 +339,16 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     # The diamond: one entry asked the same way by two consumers, therefore two
     # arrows onto it and one build of it.
     formatter = asked["directory+../formatter"]
-    for consumer in ("directory+../sources/logger", "directory+../sources/metrics"):
-        assert arrow_ids(entries[asked[consumer]]["dependencies"]) == [formatter]
+    clock = asked["directory+../clock"]
+    logger = entries[asked["directory+../sources/logger"]]
+    metrics = entries[asked["directory+../sources/metrics"]]
+    assert arrow_ids(logger["dependencies"]) == [formatter]
+    numbers = asked["git+../../repositories/generated/numbers#^1.0.0"]
+    assert arrow_ids(metrics["dependencies"]) == [formatter, clock, numbers]
+
+    # The only Git repository, therefore the only one with a version.
+    assert entries[numbers]["resolved"]["version"]["reference"] == "v1.1.0"
+    assert "content" not in entries[numbers]["resolved"]
 
     # The two consumers take different exports out of that one entry, which the
     # arrows carry and the request does not: the logger names an import, the
@@ -344,9 +358,8 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     assert logger_arrow["imports"] == ["formatter-loud"]
     assert "imports" not in metrics_arrow
 
-    assert arrow_ids(entries[formatter]["dependencies"]) == [
-        asked["directory+../clock"]
-    ]
+    below_formatter = [clock, asked["directory+../letters"]]
+    assert arrow_ids(entries[formatter]["dependencies"]) == below_formatter
     assert entries[asked["directory+../clock"]]["dependencies"] == []
 
     # A directory is asked as the project file spells it, and resolves to an
@@ -355,9 +368,9 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     assert entries[formatter]["request"]["link"] == "static"
 
     # What the formatter was built against, as a lock of its own under its
-    # build directory: the clock, as the formatter asked for it.
+    # build directory: the clock and the letters, as the formatter asked for them.
     formatter_asked = read_dependency_lock(cache_dir, entries[formatter]["built"])
-    assert arrow_ids(formatter_asked["dependencies"]) == [asked["directory+../clock"]]
+    assert arrow_ids(formatter_asked["dependencies"]) == below_formatter
 
     # One build of the formatter covers both asks, therefore its build directory
     # holds the library each consumer links against.
@@ -377,8 +390,379 @@ def test_lock_example_records_a_tree_three_deep_with_one_shared_dependency(
     # two lines counted in order is one build of it serving both consumers.
     assert result.stdout.splitlines() == [
         "[1] HELLO FROM THE LOGGER",
-        "[2] 42 requests",
+        "[2] 1,042 requests",
     ]
+
+
+def resolved_by_location(lock):
+    """What every entry of a lock resolved to, by the last part of its location."""
+    return {
+        entry["request"]["location"].rsplit("/", 1)[-1]: entry.get("resolved", {})
+        for entry in lock["entries"]
+    }
+
+
+def built_of(lock, name):
+    """The name of the build directory of the entry whose location ends in `name`."""
+    (built,) = (
+        entry["built"]
+        for entry in lock["entries"]
+        if entry["request"]["location"].endswith("/" + name)
+    )
+    return built
+
+
+def read_resolve_locks(project_dir):
+    """Read the lock each dependency's own resolve wrote."""
+    paths = project_dir.glob("build/golem/resolve/*/golem/resolution/golemfile.lock")
+    locks = [json.loads(path.read_text(encoding="utf-8"))["locks"][0] for path in paths]
+    assert locks
+    return locks
+
+
+def declare_metrics_first(project_dir):
+    """Make the project resolve its metrics before its logger."""
+    project_file = project_dir / "golemfile.py"
+    lines = project_file.read_text(encoding="utf-8").splitlines(keepends=True)
+    logger, metrics = (
+        next(i for i, line in enumerate(lines) if f'name="{name}"' in line)
+        for name in ("logger", "metrics")
+    )
+    lines[logger], lines[metrics] = lines[metrics], lines[logger]
+    text = "".join(lines)
+    swapped = text.replace('["logger", "metrics"]', '["metrics", "logger"]')
+    assert swapped != text
+    project_file.write_text(swapped, encoding="utf-8")
+
+
+@pytest.mark.parametrize("metrics_first", [False, True])
+def test_lock_example_joins_what_each_consumer_resolved(
+    example_tmp_path, metrics_first
+):
+    # The logger asks for the loud formatter, which uses the letters. The metrics ask
+    # for the default one, which does not. But a resolve covers every export, therefore
+    # both find the same, in both orders.
+    require_cxx_compiler()
+
+    project_dir = copy_example_project("lock", example_tmp_path)
+    cache_dir = example_tmp_path / "cache"
+    if metrics_first:
+        declare_metrics_first(project_dir)
+
+    run_golem(project_dir, cache_dir, "configure", "--variant=debug")
+    result = run_golem(project_dir, cache_dir, "resolve")
+
+    # Each dependency is resolved once, whoever asks for it.
+    output = result.stdout + result.stderr
+    names = re.findall(r"^Resolving @?(\w+)\S* \(", output, re.M)
+    assert sorted(names) == [
+        "clock",
+        "formatter",
+        "letters",
+        "logger",
+        "metrics",
+        "numbers",
+    ]
+
+    (lock,) = read_locks(project_dir)
+    resolved = resolved_by_location(lock)
+
+    assert {name: found.get("conditioned_on") for name, found in resolved.items()} == {
+        "logger": ["osystem"],
+        "metrics": ["osystem"],
+        "formatter": ["osystem"],
+        "clock": None,
+        "letters": ["osystem"],
+        "numbers#^1.0.0": None,
+    }
+    # A copied directory has a content, and a Git repository has a version instead.
+    assert [name for name, found in resolved.items() if "content" not in found] == [
+        "numbers#^1.0.0"
+    ]
+    assert [name for name, found in resolved.items() if "recipe" in found] == [
+        "letters"
+    ]
+
+    # What each dependency resolved for itself says the same of what it shares.
+    for below in map(resolved_by_location, read_resolve_locks(project_dir)):
+        assert below == {name: resolved[name] for name in below}
+
+
+def test_lock_example_ignores_what_a_dependency_does_not_export(example_tmp_path):
+    # Nothing exports the test program of the clock, therefore no consumer meets its
+    # condition or what it uses. So the checks can be missing, and using the formatter,
+    # which itself uses the clock, is not a cycle.
+    require_cxx_compiler()
+
+    project_dir = copy_example_project("lock", example_tmp_path)
+    cache_dir = example_tmp_path / "cache"
+    sources = example_tmp_path / "sources"
+    shutil.rmtree(sources / "checks")
+    project_file = sources / "clock" / "golemfile.py"
+    project_file.write_text(
+        project_file.read_text(encoding="utf-8") + """
+    project.dependency(name="formatter", directory="../formatter", link="static")
+    test.when(variant="debug", deps=["formatter"])
+""",
+        encoding="utf-8",
+    )
+
+    run_golem(project_dir, cache_dir, "configure", "--variant=debug")
+    run_golem(project_dir, cache_dir, "resolve")
+    run_golem(project_dir, cache_dir, "dependencies")
+    run_golem(project_dir, cache_dir, "build")
+
+    (lock,) = read_locks(project_dir)
+    assert list(lock["resolved_for"]) == ["osystem"]
+    assert "checks" not in resolved_by_location(lock)
+    clock_bin = find_build_directory(cache_dir, built_of(lock, "clock")) / "bin"
+    assert [path.name for path in clock_bin.iterdir()] == [
+        static_library_name("clock-debug")
+    ]
+
+
+def test_clock_source_builds_its_test_program_as_a_root_project(example_tmp_path):
+    # What no consumer meets is still there for the clock itself.
+    require_cxx_compiler()
+
+    copy_example_project("lock", example_tmp_path)
+    project_dir = example_tmp_path / "sources" / "clock"
+    cache_dir = example_tmp_path / "cache"
+
+    # Static, because the clock has no macro to export its symbols on Windows.
+    run_golem(project_dir, cache_dir, "configure", "--variant=debug", "--link=static")
+    run_golem(project_dir, cache_dir, "resolve")
+    run_golem(project_dir, cache_dir, "dependencies")
+    run_golem(project_dir, cache_dir, "build")
+
+    (lock,) = read_locks(project_dir)
+    assert list(lock["resolved_for"]) == ["variant"]
+    assert list(resolved_by_location(lock)) == ["checks"]
+
+    result = run_binary(program_path(project_dir, "clock-test-debug"), project_dir)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["checked 2 stamps"]
+
+
+def test_conflict_cycle_example_is_refused_and_leaves_no_lock(example_tmp_path):
+    require_cxx_compiler()
+
+    project_dir = copy_example_project("conflict-cycle", example_tmp_path)
+    cache_dir = example_tmp_path / "cache"
+
+    run_golem(project_dir, cache_dir, "configure", "--variant=debug")
+    with pytest.raises(AssertionError) as refusal:
+        run_golem(project_dir, cache_dir, "resolve")
+
+    cycle = (
+        r"form a cycle: root project -> \S+/journal -> \S+/settings -> \S+/journal\n"
+    )
+    assert re.search(cycle, str(refusal.value))
+    assert not (project_dir / "golemfile.lock").exists()
+
+
+def test_lock_example_overrides_a_version_below_the_root(example_tmp_path):
+    # The metrics only write the numbers in `deps=`, with the version that the override
+    # replaces.
+    require_cxx_compiler()
+
+    project_dir = copy_example_project("lock", example_tmp_path)
+    cache_dir = example_tmp_path / "cache"
+
+    run_golem(
+        project_dir,
+        cache_dir,
+        "configure",
+        "--variant=debug",
+        "--overrides-configuration=overrides.json",
+    )
+    run_golem(project_dir, cache_dir, "resolve")
+    run_golem(project_dir, cache_dir, "dependencies")
+    run_golem(project_dir, cache_dir, "build")
+
+    (lock,) = read_locks(project_dir)
+    entries = {
+        entry["request"]["location"].rsplit("/", 1)[-1]: entry
+        for entry in lock["entries"]
+    }
+    numbers = entries["numbers#1.0.0"]
+    assert numbers["resolved"]["version"]["reference"] == "v1.0.0"
+    assert numbers["id"] in arrow_ids(entries["metrics"]["dependencies"])
+
+    result = run_binary(program_path(project_dir, "hello-lock-debug"), project_dir)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[1] == "[2] 1042 requests"
+
+
+def test_lock_example_locks_everything_the_root_declares(example_tmp_path):
+    # The root declares the letters and uses them nowhere. A selection on the command
+    # line changes nothing either.
+    require_cxx_compiler()
+
+    project_dir = copy_example_project("lock", example_tmp_path)
+    cache_dir = example_tmp_path / "cache"
+    project_file = project_dir / "golemfile.py"
+    project_file.write_text(
+        project_file.read_text(encoding="utf-8")
+        + '\n    project.dependency(name="letters", directory="../sources/letters")\n',
+        encoding="utf-8",
+    )
+
+    run_golem(project_dir, cache_dir, "configure", "--variant=debug")
+    run_golem(project_dir, cache_dir, "resolve")
+    (lock,) = read_locks(project_dir)
+    (declared,) = (
+        entry
+        for entry in lock["entries"]
+        if entry["request"]["location"] == "directory+../sources/letters"
+    )
+    assert declared["resolved"]["conditioned_on"] == ["osystem"]
+    assert declared["resolved"]["recipe"]
+    assert declared["id"] in arrow_ids(lock["dependencies"])
+
+    run_golem(project_dir, cache_dir, "resolve", "--targets=hello-lock")
+    assert read_locks(project_dir) == [lock]
+
+
+def test_lock_example_drops_the_recipe_of_a_kept_version(example_tmp_path):
+    # A lock keeps its versions with `--only-update-dependencies-regex`, but not its
+    # recipes. Here the letters get a project file of their own between two resolves,
+    # therefore no recipe serves them anymore.
+    require_cxx_compiler()
+
+    project_dir = copy_example_project("lock", example_tmp_path)
+    cache_dir = example_tmp_path / "cache"
+
+    run_golem(project_dir, cache_dir, "configure", "--variant=debug")
+    run_golem(project_dir, cache_dir, "resolve")
+    (lock,) = read_locks(project_dir)
+    assert "recipe" in resolved_by_location(lock)["letters"]
+
+    recipe = example_tmp_path / "cookbook" / "@letters" / "golemfile.py"
+    shutil.copy(recipe, example_tmp_path / "sources" / "letters")
+    run_golem(
+        project_dir, cache_dir, "resolve", "--only-update-dependencies-regex=nothing"
+    )
+
+    (lock,) = read_locks(project_dir)
+    assert "recipe" not in resolved_by_location(lock)["letters"]
+
+
+def run_git(repository, *args):
+    # The configuration of the user is left out, since it may ask to sign what it makes.
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        cwd=repository,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull},
+        check=True,
+        capture_output=True,
+    )
+
+
+def make_repository(directory, name, *deps):
+    """Make a repository holding a library, released as v1.0.0."""
+    repository = directory / name
+    (repository / "src").mkdir(parents=True)
+    (repository / "src" / "lib.cpp").write_text(f"int {name};\n", encoding="utf-8")
+    write_project(repository, directory, deps, f'library(name="{name}", ')
+    run_git(repository, "init", "--quiet")
+    run_git(repository, "add", "--all")
+    release(repository, "v1.0.0")
+    return repository
+
+
+def release(repository, tag):
+    run_git(repository, "commit", "--quiet", "--allow-empty", "--message", tag)
+    run_git(repository, "tag", tag)
+
+
+def write_project(project_dir, repositories, deps, definition):
+    """Write a project file declaring repositories, and using the first one."""
+    lines = ["def configure(project):"]
+    for dep in deps:
+        url = (repositories / dep).as_uri()
+        lines.append(
+            f'    project.dependency(name="{dep}", repository="{url}", '
+            'version="^1.0.0")'
+        )
+    lines.append(f'    project.{definition}source=["src"], deps={list(deps[:1])})')
+    text = "\n".join(lines) + "\n"
+    (project_dir / "golemfile.py").write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("declared", [("outer",), ("outer", "clock")])
+def test_a_kept_version_reaches_the_whole_tree(example_tmp_path, declared):
+    # The outer uses the inner, which uses the clock. The clock is kept, although the
+    # outer does not know of it and a newer version of it is out.
+    require_cxx_compiler()
+
+    repositories = example_tmp_path / "made-repositories"
+    clock = make_repository(repositories, "clock")
+    make_repository(repositories, "inner", "clock")
+    make_repository(repositories, "outer", "inner")
+    # It names the local cookbook, therefore no remote has to be reached.
+    project_dir = copy_example_project("lock", example_tmp_path)
+    cache_dir = example_tmp_path / "cache"
+    write_project(project_dir, repositories, declared, 'program(name="hello", ')
+
+    run_golem(project_dir, cache_dir, "configure", "--variant=debug")
+    run_golem(project_dir, cache_dir, "resolve")
+    first = read_locks(project_dir)
+    release(clock, "v1.1.0")
+
+    run_golem(
+        project_dir, cache_dir, "resolve", "--only-update-dependencies-regex=nothing"
+    )
+    assert read_locks(project_dir) == first
+
+    run_golem(
+        project_dir, cache_dir, "resolve", "--only-update-dependencies-regex=.*clock"
+    )
+    versions = {
+        name.partition("#")[0]: resolved["version"]["reference"]
+        for name, resolved in resolved_by_location(*read_locks(project_dir)).items()
+    }
+    assert versions == {"outer": "v1.0.0", "inner": "v1.0.0", "clock": "v1.1.0"}
+
+
+def test_a_reused_dependency_keeps_the_record_of_its_overrides(example_tmp_path):
+    # The inner is resolved for the outer, then reused for the other. An override
+    # changes the clock below it.
+    require_cxx_compiler()
+
+    repositories = example_tmp_path / "made-repositories"
+    clock = make_repository(repositories, "clock")
+    release(clock, "v1.1.0")
+    make_repository(repositories, "inner", "clock")
+    make_repository(repositories, "outer", "inner")
+    make_repository(repositories, "other", "inner")
+    project_dir = copy_example_project("lock", example_tmp_path)
+    cache_dir = example_tmp_path / "cache"
+    write_project(
+        project_dir, repositories, ("outer", "other"), 'program(name="hello", '
+    )
+    override = {"name": "clock", "repository": clock.as_uri(), "version": "1.0.0"}
+    (project_dir / "overrides.json").write_text(json.dumps([override]), "utf-8")
+
+    run_golem(
+        project_dir,
+        cache_dir,
+        "configure",
+        "--variant=debug",
+        "--overrides-configuration=overrides.json",
+    )
+    result = run_golem(project_dir, cache_dir, "resolve")
+    assert result.stdout.count("Resolving inner (") == 1
+
+    (lock,) = read_locks(project_dir)
+    assert len(lock["entries"]) == 4
+    (resolved_clock,) = (
+        entry for entry in lock["entries"] if "/clock#" in entry["request"]["location"]
+    )
+    assert resolved_clock["resolved"]["version"]["reference"] == "v1.0.0"
+    record = project_dir / "build" / "golem" / "resolution" / "overrides.json"
+    (effect,) = json.loads(record.read_text(encoding="utf-8"))["overridden"]
+    assert effect["id"] == resolved_clock["id"]
 
 
 def test_modules_example_resolves_dependencies_builds_and_runs_named_modules(
@@ -460,22 +844,34 @@ def test_minimal_example_builds_and_runs(example_tmp_path, project_variant):
     assert "FOO!" in result.stdout
 
 
+def rewrite_project_file(project_dir, *replacements):
+    """Replace parts of an example's project file, each found exactly once."""
+    project_file = project_dir / "golemfile.py"
+    text = project_file.read_text(encoding="utf-8")
+    for written, replacement in replacements:
+        assert text.count(written) == 1
+        text = text.replace(written, replacement)
+    project_file.write_text(text, encoding="utf-8")
+
+
+DEPENDENCIES_EXAMPLE_REMOTES = (
+    "https://github.com/nlohmann/json.git",
+    "https://github.com/microsoft/GSL.git",
+)
+
+
 def test_a_dependency_is_named_by_the_recipe_saying_where_it_is(example_tmp_path):
     require_cxx_compiler()
-    require_git_remote_access("https://github.com/nlohmann/json.git")
+    require_git_remote_access(*DEPENDENCIES_EXAMPLE_REMOTES)
 
     project_dir = copy_example_project("dependencies", example_tmp_path)
     cache_dir = example_tmp_path / "cache"
 
     # The same dependency, written as the name the cookbook holds it under.
     # `@json` is one rung: only what the recipe declares says where json is.
-    (project_dir / "golemfile.py").write_text(
-        "def configure(project):\n"
-        "    project.dependency(name='json', location='@json',\n"
-        "                       version='^3.0.0', shallow=True)\n"
-        "    project.program(name='hello-dependencies', source=['src'],\n"
-        "                    deps=['json'])\n",
-        encoding="utf-8",
+    rewrite_project_file(
+        project_dir,
+        ("https://github.com/nlohmann/json.git#^3.0.0", "@json#^3.0.0"),
     )
 
     run_golem(project_dir, cache_dir, "configure", "--variant=debug")
@@ -506,7 +902,7 @@ def test_a_dependency_is_labelled_by_the_consumer_and_built_by_its_import(
     example_tmp_path,
 ):
     require_cxx_compiler()
-    require_git_remote_access("https://github.com/nlohmann/json.git")
+    require_git_remote_access(*DEPENDENCIES_EXAMPLE_REMOTES)
 
     project_dir = copy_example_project("dependencies", example_tmp_path)
     cache_dir = example_tmp_path / "cache"
@@ -514,14 +910,19 @@ def test_a_dependency_is_labelled_by_the_consumer_and_built_by_its_import(
     # `name` is the consumer's own label, used in `deps=`, and json has never
     # heard of it. The import is the only one spelled in json's vocabulary, so
     # it is what the sub-invocation is asked to build.
-    (project_dir / "golemfile.py").write_text(
-        "def configure(project):\n"
-        "    project.dependency(name='blob', imports='json',\n"
-        "                       repository='https://github.com/nlohmann/json.git',\n"
-        "                       version='^3.0.0', shallow=True)\n"
-        "    project.program(name='hello-dependencies', source=['src'],\n"
-        "                    deps=['blob'])\n",
-        encoding="utf-8",
+    rewrite_project_file(
+        project_dir,
+        ("https://github.com/nlohmann/json.git#^3.0.0", "blob"),
+        (
+            "def configure(project):\n",
+            "def configure(project):\n"
+            "    project.dependency(\n"
+            "        name='blob',\n"
+            "        imports='json',\n"
+            "        repository='https://github.com/nlohmann/json.git',\n"
+            "        version='^3.0.0',\n"
+            "    )\n",
+        ),
     )
 
     run_golem(project_dir, cache_dir, "configure", "--variant=debug")
@@ -545,7 +946,7 @@ def test_a_dependency_is_labelled_by_the_consumer_and_built_by_its_import(
 
 def test_dependencies_example_honors_overrides_configuration(example_tmp_path):
     require_cxx_compiler()
-    require_git_remote_access("https://github.com/nlohmann/json.git")
+    require_git_remote_access(*DEPENDENCIES_EXAMPLE_REMOTES)
 
     project_dir = copy_example_project("dependencies", example_tmp_path)
     cache_dir = example_tmp_path / "cache"
@@ -578,10 +979,6 @@ def test_dependencies_example_honors_overrides_configuration(example_tmp_path):
 
 def test_cache_example_respects_custom_cache_directories(example_tmp_path):
     require_cxx_compiler()
-    require_git_remote_access(
-        "https://github.com/nlohmann/json.git",
-        "https://github.com/microsoft/GSL.git",
-    )
 
     project_dir = copy_example_project("cache", example_tmp_path)
     cache_dir = example_tmp_path / "cache"
@@ -595,7 +992,7 @@ def test_cache_example_respects_custom_cache_directories(example_tmp_path):
         # hold for the checkout and for the copy this test runs in. Its trailing
         # directory name is the part that is the same in both.
         "--additional-cache-directory=cache-cookbook=.*cookbook$",
-        "--additional-cache-directory=cache-json=.*nlohmann.*",
+        "--additional-cache-directory=cache-numbers=.*numbers$",
         "--variant=release",
     )
     run_golem(project_dir, cache_dir, "resolve")
@@ -605,7 +1002,7 @@ def test_cache_example_respects_custom_cache_directories(example_tmp_path):
     # Non-empty, not merely present: the example gitignores these rather than
     # not having them, so an existence check passes on a machine that has run it
     # in place whether or not this run wrote anything.
-    for bucket in ("cache-default", "cache-json", "cache-cookbook"):
+    for bucket in ("cache-default", "cache-numbers", "cache-cookbook"):
         assert any((project_dir / bucket).iterdir()), bucket
 
     binary = program_path(project_dir, "hello-cache")
@@ -614,7 +1011,7 @@ def test_cache_example_respects_custom_cache_directories(example_tmp_path):
     result = run_binary(binary, project_dir)
 
     assert result.returncode == 0, result.stderr
-    assert '"x": 1' in result.stdout
+    assert result.stdout.splitlines() == ["HELLO FROM THE CACHE", "1,042"]
 
 
 @pytest.mark.qt

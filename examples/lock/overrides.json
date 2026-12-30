@@ -1,0 +1,6 @@
+[
+    {
+        "location": "git+../repositories/generated/numbers",
+        "version": "1.0.0"
+    }
+]

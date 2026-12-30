@@ -36,13 +36,17 @@ from golemcpp.golem.cache_directory import CacheDirectory
 from golemcpp.golem.context import Context
 from golemcpp.golem.context import Phase
 from golemcpp.golem.definition import Definition
+from golemcpp.golem import lockfile
 from golemcpp.golem.dependency import Dependency
+from golemcpp.golem.dependency_arrow import DependencyArrow
 from golemcpp.golem.export_manifest import ExportManifest
 from golemcpp.golem.lockfile import Lock
 from golemcpp.golem.lockfile import LockEntry
+from golemcpp.golem.lockfile import Lockfile
 from golemcpp.golem.overrides_record import OverrideEffect
 from golemcpp.golem.overrides_record import OverridesRecord
 from golemcpp.golem import build_manifest
+from golemcpp.golem import overrides
 from golemcpp.golem import overrides_record
 from golemcpp.golem.build_profile import BuildProfile
 from golemcpp.golem.requested_build import RequestedBuild
@@ -424,7 +428,7 @@ def make_artifact_context(remote=""):
 
 
 def test_a_target_artifact_sits_under_the_dependency_it_belongs_to():
-    # `resolve_recursively` writes one file per target of a task, so the
+    # `resolve_subtrees` writes one file per target of a task, so the
     # dependency contains its exports and an export contains its targets.
     context = make_artifact_context()
     identity = generate_id(EXPORTED_FROM)
@@ -931,11 +935,9 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
     context.get_dep_location = lambda dep: "/tmp/dep-export"
     context.get_dep_build_location = lambda dep: "/tmp/repo/build"
     context.make_requested_build_for = lambda dep: SimpleNamespace(id="deadbeef")
-    context.get_pending_lock_path = (
-        lambda: "/tmp/build/golem/resolution/golemfile.lock.pending"
-    )
     context.get_resolve_directory = lambda: "/tmp/build/golem/resolve"
-    context.get_only_update_dependencies_regex = lambda: ""
+    context.context.options.previous_lock = ""
+    context.get_only_update_dependencies_regex = lambda: "json"
     # Where this project wrote what its consumers selected out of the dependency.
     context.write_dep_selections = (
         lambda dep: "/tmp/build/golem/selections/deadbeef.json"
@@ -964,7 +966,8 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
         variant=None,
         shallow=False,
         resolved=DependencyResolution(
-            version=ResolvedVersion(reference="1.0.0", revision="cafebabe")
+            locator="https://host/demo.git",
+            version=ResolvedVersion(reference="1.0.0", revision="cafebabe"),
         ),
         imports=["demo"],
         targets=[],
@@ -987,14 +990,27 @@ def test_run_dep_command_forwards_runtime_link_and_runtime_variant(monkeypatch):
     # Every dependency gets it, whether shallow or not.
     assert "--resolved-reference=1.0.0" in calls[0]
     # A resolve stands in a scratch of the root's, named by the ask's id, reads
-    # the lock as the walk has it so far, and exports nothing: --export is a
+    # what this project hands down there, and exports nothing: --export is a
     # switch for the build, carried along with the options configure persists.
     # Joined the way the code joins it, since the separator is the platform's.
     assert (
         "--build-dir={}".format(os.path.join("/tmp/build/golem/resolve", "deadbeef"))
         in calls[0]
     )
-    assert "--lock=/tmp/build/golem/resolution/golemfile.lock.pending" in calls[0]
+    pending_lock_path = os.path.join(
+        "/tmp/build/golem/resolve",
+        "deadbeef",
+        "golem",
+        "resolution",
+        "golemfile.lock.pending",
+    )
+    assert "--pending-lock={}".format(pending_lock_path) in calls[0]
+    # What to keep from the previous lock is worked out by every resolve of the tree.
+    previous_lock_path = os.path.join(
+        "/tmp/build/golem/resolve", "golemfile.lock.previous"
+    )
+    assert "--only-update-dependencies-regex=json" in calls[0]
+    assert "--previous-lock={}".format(previous_lock_path) in calls[0]
     assert "--selections=/tmp/build/golem/selections/deadbeef.json" in calls[0]
     assert "--export" in calls[0]
     assert not any(arg.startswith("--export=") for arg in calls[0])
@@ -1049,7 +1065,7 @@ def test_a_miss_refuses_a_read_only_cache_location(monkeypatch):
     )
 
     with pytest.raises(RuntimeError, match="read-only cache location /shared/cache"):
-        context.dep_command(config=None, dep=dep, command="build", enable_env=True)
+        context.dep_command(config=None, dep=dep, command="build")
 
 
 def make_dep_for_a_build():
@@ -1083,7 +1099,6 @@ def make_dep_for_a_build():
 def run_dep_command_for_a_build(monkeypatch, answers):
     """Run dep_command over the gaps given, and return what it built."""
     context = make_runtime_context(runtime_variant="release")
-    context.deps_resolve = False
     stub_dependency_manager(monkeypatch, context)
     monkeypatch.setattr(golem_context.Logs, "warn", lambda *args, **kwargs: None)
 
@@ -1096,18 +1111,38 @@ def run_dep_command_for_a_build(monkeypatch, answers):
     built = []
     context.run_dep_command = lambda dep, command: built.append(command)
 
-    context.dep_command(
-        config=None, dep=make_dep_for_a_build(), command="build", enable_env=True
-    )
+    context.dep_command(config=None, dep=make_dep_for_a_build(), command="build")
 
     return built, remaining
+
+
+@pytest.mark.parametrize("missing", [None, "/tmp/built/exports/demo.json"])
+def test_using_a_dependency_never_builds_it(monkeypatch, missing):
+    context = make_runtime_context(runtime_variant="release")
+    stub_dependency_manager(monkeypatch, context)
+    context.read_build_readiness = lambda dep, command: golem_context.BuildReadiness(
+        missing=missing, needs_building=command == "build"
+    )
+    used, built = [], []
+    context.use_dep = lambda config, dep: used.append(dep.name)
+    context.run_dep_command = lambda dep, command: built.append(command)
+    # A real dependency, because its options could hide the method.
+    dep = declare_clock()
+
+    if missing is None:
+        dep.use_export(context, None)
+        assert used == [dep.name]
+    else:
+        with pytest.raises(RuntimeError, match="Can't find"):
+            dep.use_export(context, None)
+        assert used == []
+    assert built == []
 
 
 def test_walking_one_dependency_three_times_builds_it_once(monkeypatch):
     # A build command walks its dependencies once per configuration it holds, so
     # a second invocation under the walk would write the same files.
     context = make_runtime_context(runtime_variant="release")
-    context.deps_resolve = False
     stub_dependency_manager(monkeypatch, context)
     monkeypatch.setattr(golem_context.Logs, "warn", lambda *args, **kwargs: None)
     context.read_build_readiness = lambda dep, command: golem_context.BuildReadiness(
@@ -1120,9 +1155,7 @@ def test_walking_one_dependency_three_times_builds_it_once(monkeypatch):
     context.run_dep_command = lambda dep, command: built.append(command)
 
     for _ in range(3):
-        context.dep_command(
-            config=None, dep=make_dep_for_a_build(), command="build", enable_env=True
-        )
+        context.dep_command(config=None, dep=make_dep_for_a_build(), command="build")
 
     assert built == ["build"]
 
@@ -1132,7 +1165,6 @@ def test_a_build_runs_again_for_a_selection_it_did_not_cover(monkeypatch):
     # golemfile can name an import the lock was resolved without, therefore the walk
     # selects what no build covered.
     context = make_runtime_context(runtime_variant="release")
-    context.deps_resolve = False
     stub_dependency_manager(monkeypatch, context)
     monkeypatch.setattr(golem_context.Logs, "warn", lambda *args, **kwargs: None)
     context.read_build_readiness = lambda dep, command: golem_context.BuildReadiness(
@@ -1147,7 +1179,7 @@ def test_a_build_runs_again_for_a_selection_it_did_not_cover(monkeypatch):
     for targets in (["tools"], ["samples"], ["tools"]):
         dep = make_dep_for_a_build()
         dep.targets = targets
-        context.dep_command(config=None, dep=dep, command="build", enable_env=True)
+        context.dep_command(config=None, dep=dep, command="build")
 
     # The third repeats the first, which the first build covered.
     assert built == ["build", "build"]
@@ -1197,7 +1229,6 @@ def test_run_dep_command_refreshes_the_repository_only_when_building(monkeypatch
         context.get_dep_location = lambda dep: "/tmp/dep-export"
         context.get_dep_build_location = lambda dep: "/tmp/repo/build"
         context.make_requested_build_for = lambda dep: SimpleNamespace(id="deadbeef")
-        context.get_pending_lock_path = lambda: "/tmp/lock.pending"
         context.get_resolve_directory = lambda: "/tmp/resolve"
         context.get_only_update_dependencies_regex = lambda: ""
         context.write_dep_selections = lambda dep: "/tmp/selections/deadbeef.json"
@@ -1435,11 +1466,12 @@ def test_run_command_with_msvisualcpp_uses_cmd_wrapper_without_shell(monkeypatch
 # -- overrides: the precedence and the memo Context still owns ---------------
 
 
-def make_overrides_context(tmp_path, monkeypatch):
+def make_overrides_context(tmp_path, monkeypatch, is_root=True):
     project_dir = tmp_path / "project"
     project_dir.mkdir(exist_ok=True)
     context = make_repository_context(project_dir=project_dir, deps_resolve=False)
     context.resolved_overrides = ""
+    context.is_root_project = lambda: is_root
     monkeypatch.setattr(
         context, "make_build_path", lambda path: str(tmp_path / "build" / path)
     )
@@ -1463,6 +1495,28 @@ def test_an_explicit_configuration_stands_in_for_the_overlays(monkeypatch, tmp_p
     assert [override.repository for override in overrides] == ["https://host/fmt.git"]
 
 
+def test_a_relative_override_starts_from_the_root_project(monkeypatch, tmp_path):
+    # The file is not in the project, and a dependency reads what the root hands down.
+    root, project_dir = make_overrides_context(tmp_path, monkeypatch)
+    (project_dir / "mylib").mkdir()
+    path = tmp_path / "shared" / "overrides.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps([{"location": "mylib"}]), encoding="utf-8")
+    monkeypatch.setenv("GOLEM_OVERRIDES_CONFIGURATION", str(path))
+
+    (in_root,) = root.load_overrides_configuration()
+
+    dependency, _ = make_overrides_context(tmp_path, monkeypatch, is_root=False)
+    dependency.get_project_dir = lambda: str(tmp_path / "elsewhere")
+    monkeypatch.setenv("GOLEM_OVERRIDES_CONFIGURATION", root.resolved_overrides)
+    (in_dependency,) = dependency.load_overrides_configuration()
+
+    expected = (project_dir / "mylib").resolve().as_uri()
+    assert in_root.get_source_location() == expected
+    assert in_dependency.get_source_location() == expected
+    assert dependency.resolved_overrides == root.resolved_overrides
+
+
 def test_the_resolved_overrides_path_is_worked_out_once(monkeypatch, tmp_path):
     # Sub-builds are handed this memo, so it must survive being read again.
     context, project_dir = make_overrides_context(tmp_path, monkeypatch)
@@ -1471,7 +1525,7 @@ def test_the_resolved_overrides_path_is_worked_out_once(monkeypatch, tmp_path):
 
     context.load_overrides_configuration()
     resolved = context.resolved_overrides
-    assert resolved == str(project_dir / "explicit.json")
+    assert resolved == str(tmp_path / "build" / "overrides.json")
 
     monkeypatch.delenv("GOLEM_OVERRIDES_CONFIGURATION")
     context.load_overrides_configuration()
@@ -1800,7 +1854,9 @@ def make_defaults_context(*, declared, selects_nothing):
         selections=((export_selection.ExportSelection(),) if selects_nothing else ())
     )
     context.context = SimpleNamespace(
-        options=SimpleNamespace(exports="", targets="", selections="")
+        options=SimpleNamespace(
+            exports="", targets="", selections="", resolved_compiler=None
+        )
     )
     return context
 
@@ -2311,7 +2367,9 @@ def make_selection_context(*, exports="", targets="", selections=None):
         selections=selections
     )
     context.context = SimpleNamespace(
-        options=SimpleNamespace(exports="", targets="", export="", selections="")
+        options=SimpleNamespace(
+            exports="", targets="", export="", selections="", resolved_compiler=None
+        )
     )
     return context
 
@@ -2654,35 +2712,6 @@ def test_a_dependency_reads_the_lock_its_consumer_wrote_under_its_build_director
     )
 
 
-def test_the_pending_lock_stays_under_the_build_directory():
-    # Scratch of a walk, wherever the lock it becomes is written.
-    context = make_lock_path_context(is_root=True)
-
-    assert context.get_pending_lock_path() == absolute_path(
-        "proj", "build", "golem", "resolution", "golemfile.lock.pending"
-    )
-
-
-def test_two_declarations_coming_to_one_invocation_are_one_key():
-    # What tells one sub-invocation from another is the source, how it is built
-    # and what is asked of it -- never the local name.
-    first = declare_dependency(name="lib", repository="https://host/json.git")
-    second = declare_dependency(name="hdr", repository="https://host/json.git")
-
-    assert Context.make_dep_invocation_key(first) == Context.make_dep_invocation_key(
-        second
-    )
-
-
-def test_two_declarations_selecting_different_exports_are_two_keys():
-    first = declare_dependency(repository="https://host/json.git", imports="core")
-    second = declare_dependency(repository="https://host/json.git", imports="headers")
-
-    assert Context.make_dep_invocation_key(first) != Context.make_dep_invocation_key(
-        second
-    )
-
-
 def make_implying_context(project_dir, *dependencies):
     """A context that can imply a dependency from a reference."""
     context = make_dependency_context(*dependencies)
@@ -2714,9 +2743,235 @@ def test_one_entry_written_twice_is_gathered_once(tmp_path):
     # matching below never sees the second one.
     (tmp_path / "mylib").mkdir()
     context = make_implying_context(tmp_path)
-    context.project.definitions = [define("a", ["./mylib"]), define("b", ["./mylib"])]
+    definitions = [define("a", ["./mylib"]), define("b", ["./mylib"])]
 
-    assert context.gather_dependency_references() == ["./mylib"]
+    assert context.gather_dependency_references(definitions) == ["./mylib"]
+
+
+def make_scoped_context(project_dir, *, is_root, selections=()):
+    """
+    A context whose project uses one dependency per kind of definition.
+
+    - `for-library` is used by an exported library
+    - `for-export` is only used by the export of that library
+    - `for-program` is used by a program
+    - `unused` is used by nothing
+    """
+    context = Context.__new__(Context)
+    project = Project(project_dir=str(project_dir))
+    for name, condition in (
+        ("for-library", {"variant": "debug"}),
+        ("for-export", {}),
+        ("for-program", {"link": "static"}),
+        ("unused", {"runtime_link": "static"}),
+    ):
+        project.dependency(name=name, repository="https://host/{}.git".format(name))
+        if condition:
+            project.deps[-1].when(**condition)
+    library = project.library(name="mylib", deps=["for-library"])
+    library.when(osystem="windows", defines=["W"])
+    project.export(name="mylib", deps=["for-export"])
+    program = project.program(name="mytest", deps=["for-program"])
+    program.when(compiler="clang", defines=["C"])
+    project.normalize()
+    context.project = project
+    context.is_root_project = lambda: is_root
+    context.get_project_dir = lambda: str(project_dir)
+    context.osname = lambda: "linux"
+    context.compiler = lambda: "gcc"
+    context.compiler_name = lambda: "gcc"
+    context.get_arch = lambda: "x86_64"
+    context.distribution = lambda: ""
+    context.release = lambda: ""
+    context.context = SimpleNamespace(
+        options=SimpleNamespace(
+            exports="",
+            targets="",
+            selections="",
+            variant="debug",
+            link="shared",
+            runtime_link="shared",
+            runtime_variant="debug",
+        )
+    )
+    context.selections = export_selection_record.ExportSelectionRecord(
+        selections=selections
+    )
+    return context
+
+
+def names_in_scope(context):
+    return [dep.name for dep in context.list_dependencies_in_scope()]
+
+
+def test_everything_the_root_declares_is_in_scope(tmp_path):
+    context = make_scoped_context(tmp_path, is_root=True)
+
+    assert names_in_scope(context) == [
+        "for-library",
+        "for-export",
+        "for-program",
+        "unused",
+    ]
+    assert context.list_condition_fields_in_scope() == [
+        "compiler",
+        "link",
+        "osystem",
+        "runtime_link",
+        "variant",
+    ]
+
+
+def test_only_what_a_dependency_exports_is_in_scope(tmp_path):
+    context = make_scoped_context(tmp_path, is_root=False)
+
+    assert names_in_scope(context) == ["for-library", "for-export"]
+    assert context.list_condition_fields_in_scope() == ["osystem", "variant"]
+
+
+def test_a_dependency_stays_in_scope_when_its_version_is_overridden(tmp_path):
+    # It is only written in `deps=`, with the version that the override replaces.
+    context = make_scoped_context(tmp_path, is_root=False)
+    url = "https://host/implied.git"
+    context.project.library(name="other", deps=[url + "#^1.0.0"])
+    context.project.normalize()
+    context.imply_dependencies_from_references()
+    override = Dependency(repository=url, version="2.0.0")
+    override.update_source(str(tmp_path))
+    before = context.list_dependencies_in_scope()
+
+    overrides.apply_overrides([override], before)
+
+    assert before[-1].implicit and before[-1].version == "2.0.0"
+    assert context.list_dependencies_in_scope() == before
+
+
+@pytest.mark.parametrize("is_root", [True, False])
+def test_a_build_reaches_a_dependency_whose_version_is_overridden(tmp_path, is_root):
+    context = make_scoped_context(tmp_path, is_root=is_root)
+    url = "https://host/implied.git"
+    library = context.project.library(name="other", deps=[url + "#^1.0.0"])
+    context.project.normalize()
+    context.imply_dependencies_from_references()
+    override = Dependency(repository=url, version="2.0.0")
+    override.update_source(str(tmp_path))
+    overrides.apply_overrides([override], context.project.deps)
+    reached = []
+
+    context.recursively_apply_to_deps(library, lambda _, dep: reached.append(dep))
+
+    assert [dep.version for dep in reached] == ["2.0.0"]
+
+
+@pytest.mark.parametrize("is_root", [True, False])
+def test_no_selection_narrows_the_scope(tmp_path, is_root):
+    whole = names_in_scope(make_scoped_context(tmp_path, is_root=is_root))
+    context = make_scoped_context(
+        tmp_path,
+        is_root=is_root,
+        selections=(export_selection.ExportSelection(imports=("mylib",)),),
+    )
+    context.context.options.targets = "mylib"
+
+    assert names_in_scope(context) == whole
+
+
+def make_overridden_identity_context(tmp_path, monkeypatch):
+    """
+    Make a context whose only dependency is written as an identity, with an override
+    written with the URL that the recipe gives.
+    """
+    url = "https://host/json.git"
+    context = make_scoped_context(tmp_path, is_root=True)
+    context.project.deps = []
+    context.project.dependency(name="json", location="@json", version="^3.0.0")
+    context.overrides_changes = []
+    context.make_cookbooks_available = lambda: None
+    context.cached_cookbooks = []
+    recipe = SimpleNamespace(
+        require_locators=lambda: None,
+        locator_for=lambda identity: url,
+        served_by=SimpleNamespace(cookbook=SimpleNamespace(cache_key="cookbook")),
+    )
+    monkeypatch.setattr(
+        golem_context,
+        "RecipeResolver",
+        lambda cookbooks: SimpleNamespace(resolve=lambda identity, report: recipe),
+    )
+    monkeypatch.setattr(golem_context.Logs, "info", lambda message: None)
+    monkeypatch.setattr(golem_context.Logs, "debug", lambda message: None)
+    override = Dependency(repository=url, version="3.10.0")
+    override.update_source(str(tmp_path))
+    context.load_overrides_configuration = lambda: [override]
+    return context
+
+
+def test_a_resolve_overrides_a_dependency_written_as_an_identity(tmp_path, monkeypatch):
+    context = make_overridden_identity_context(tmp_path, monkeypatch)
+    context.load_pending_lock = Lock
+    context.load_kept_lock = Lock
+    context.forget_lock = lambda: None
+    context.reuse_or_resolve_version = lambda dependency, kept_lock: None
+
+    context.start_resolve()
+
+    (entry,) = context.working_lock.entries.values()
+    assert entry.request.location == "@json#3.10.0"
+    assert entry.resolved.locator == "https://host/json.git"
+
+
+def test_a_lock_is_read_with_the_override_of_an_identity(tmp_path, monkeypatch):
+    context = make_overridden_identity_context(tmp_path, monkeypatch)
+    lock_path = tmp_path / "golemfile.lock"
+    lock_path.touch()
+    context.lock = None
+    context.get_lock_path = lambda: str(lock_path)
+    request = RequestedBuild(
+        location="@json#3.10.0",
+        link="shared",
+        runtime_link="shared",
+        runtime_variant="debug",
+        variant="debug",
+    )
+    locked = LockEntry(request=request, resolved=make_adopted_resolution("v3.10.0"))
+    context.read_lock_for_this_context = lambda: Lock(entries={locked.id: locked})
+
+    context.load_lock()
+
+    (dependency,) = context.project.deps
+    assert dependency.resolved.version.reference == "v3.10.0"
+
+
+def test_a_resolve_reaches_every_dependency_in_scope_once(tmp_path):
+    context = make_scoped_context(tmp_path, is_root=False)
+    reached = []
+    context.resolve_subtree = lambda dep: reached.append(dep.name)
+
+    context.resolve_subtrees()
+
+    assert reached == ["for-library", "for-export"]
+
+
+def test_a_program_is_built_by_default_in_the_root_only(tmp_path):
+    selections = (export_selection.ExportSelection(),)
+    root = make_scoped_context(tmp_path, is_root=True, selections=selections)
+    dependency = make_scoped_context(tmp_path, is_root=False, selections=selections)
+
+    assert root.resolve_selected_targets() == ["mylib", "mytest"]
+    assert dependency.resolve_selected_targets() == ["mylib"]
+
+
+def test_a_configuration_file_is_in_scope(tmp_path):
+    # Its content is merged into every definition, the libraries included.
+    (tmp_path / "extra.json").write_text(
+        json.dumps({"deps": ["unused"], "osystem": "linux", "arch": "x86_64"}),
+        encoding="utf-8",
+    )
+    context = make_scoped_context(tmp_path, is_root=False)
+    context.project.configuration("extra.json")
+
+    assert names_in_scope(context) == ["for-library", "for-export", "unused"]
+    assert "arch" in context.list_condition_fields_in_scope()
 
 
 def make_resolve_context(tmp_path, resolved_compiler=None, resolved_arch=None):
@@ -2892,34 +3147,191 @@ def make_adopted_resolution(reference="v3.12.0", revision=SETTLED_REVISION):
     )
 
 
-def test_a_request_handed_a_resolution_is_not_resolved_again(monkeypatch):
-    # An ancestor or an earlier sibling asked the same source at the same version,
-    # therefore its resolution is adopted and Git is not asked again.
-    dependency = declare_dependency(
-        name="json", repository="https://host/json.git", version="^3.0.0"
+def make_locked(name, revision=None, state="", dependencies=()):
+    locator = "https://host/{}.git".format(name)
+    return LockEntry(
+        request=RequestedBuild(location="git+{}#^1.0.0".format(locator)),
+        resolved=BuildResolution.from_dependency_resolution(
+            DependencyResolution()
+            .settle_locator(locator, "git")
+            .settle_version(
+                ResolvedVersion(reference="v1.0.0", revision=revision or name)
+            )
+        ),
+        dependencies=tuple(DependencyArrow(id=held.id) for held in dependencies),
+        state=state,
     )
-    queried = []
-    monkeypatch.setattr(Dependency, "resolve", lambda self: queried.append(self.name))
 
-    make_settling_context().settle_dependency(
-        dependency, make_adopted_resolution(), allow_resolve=True
+
+def make_lock(*entries):
+    return Lock(entries={entry.id: entry for entry in entries})
+
+
+def make_resolving_context(monkeypatch, working_lock, looked_up):
+    """A context about to choose the version of its dependencies."""
+    context = make_settling_context()
+    context.working_lock = working_lock
+    context.make_requested_build_for = lambda dep: RequestedBuild(
+        location=dep.requested_location(), version_regex=dep.version_regex
+    )
+    monkeypatch.setattr(Dependency, "resolve", lambda self: looked_up.append(self.name))
+    return context
+
+
+def declare_clock():
+    return declare_dependency(
+        name="clock", repository="https://host/clock.git", version="^1.0.0"
     )
 
-    assert queried == []
-    assert dependency.resolved.version.reference == "v3.12.0"
-    assert dependency.resolved.version.revision == SETTLED_REVISION
 
+@pytest.mark.parametrize("state", ["", lockfile.PENDING])
+def test_a_version_chosen_in_the_tree_is_not_looked_up_again(monkeypatch, state):
+    looked_up = []
+    pending = make_lock(make_locked("clock", "aaaa", state=state))
+    kept = make_lock(make_locked("clock", "bbbb"))
+    clock = declare_clock()
 
-def test_a_request_handed_no_resolution_is_resolved(monkeypatch):
-    dependency = declare_dependency(
-        name="json", repository="https://host/json.git", version="^3.0.0"
+    make_resolving_context(monkeypatch, pending, looked_up).reuse_or_resolve_version(
+        clock, kept
     )
-    queried = []
-    monkeypatch.setattr(Dependency, "resolve", lambda self: queried.append(self.name))
 
-    make_settling_context().settle_dependency(dependency, None, allow_resolve=True)
+    assert looked_up == []
+    assert clock.resolved.version.revision == "aaaa"
 
-    assert queried == ["json"]
+
+def test_a_kept_version_is_used_when_none_is_chosen_in_the_tree(monkeypatch):
+    looked_up = []
+    kept = make_lock(make_locked("clock", "bbbb"))
+    clock = declare_clock()
+
+    make_resolving_context(monkeypatch, Lock(), looked_up).reuse_or_resolve_version(
+        clock, kept
+    )
+
+    assert looked_up == []
+    assert clock.resolved.version.revision == "bbbb"
+
+
+def test_a_version_nobody_chose_is_looked_up(monkeypatch):
+    looked_up = []
+    clock = declare_clock()
+
+    make_resolving_context(monkeypatch, Lock(), looked_up).reuse_or_resolve_version(
+        clock, Lock()
+    )
+
+    assert looked_up == ["clock"]
+
+
+def make_kept_context(tmp_path, regex, lock=None, previous_lock=""):
+    context = Context.__new__(Context)
+    context.context = SimpleNamespace(
+        options=SimpleNamespace(
+            only_update_dependencies_regex=regex, previous_lock=previous_lock
+        )
+    )
+    context.read_lock_for_this_context = lambda: lock
+    context.get_resolve_directory = lambda: str(tmp_path)
+    return context
+
+
+def test_every_version_the_regex_does_not_match_is_kept_in_the_whole_tree(tmp_path):
+    logger, clock, metrics = map(make_locked, ("logger", "clock", "metrics"))
+    root = make_kept_context(tmp_path, ".*metrics", make_lock(logger, clock, metrics))
+
+    assert set(root.load_kept_lock().entries) == {logger.id, clock.id}
+
+    # The root set its lock aside, and a dependency reads it there.
+    below = make_kept_context(
+        tmp_path, ".*metrics", previous_lock=root.get_previous_lock_path()
+    )
+    assert below.load_kept_lock() == root.load_kept_lock()
+
+
+def test_nothing_is_kept_without_a_regex(tmp_path):
+    context = make_kept_context(tmp_path, "", make_lock(make_locked("clock")))
+
+    assert context.load_kept_lock() == Lock()
+    assert list(tmp_path.iterdir()) == []
+
+
+def make_walking_context(tmp_path, working_lock, resolved, made=None):
+    """
+    Make a context resolving its dependencies, whose resolves are only recorded.
+
+    Each one leaves the lock `made`, or none.
+    """
+    context = Context.__new__(Context)
+    context.working_lock = working_lock
+    context.overrides_record = OverridesRecord()
+    context.make_requested_build_for = lambda dep: RequestedBuild(
+        location=dep.requested_location()
+    )
+    context.get_resolve_directory = lambda: str(tmp_path)
+
+    def run_dep_command(dep, command):
+        resolved.append(dep.name)
+        if made is not None:
+            Lockfile(locks=[made]).write(context.get_dependency_lock_path(dep))
+
+    context.run_dep_command = run_dep_command
+    return context
+
+
+def declare_settled_clock():
+    clock = declare_clock()
+    clock.resolved = clock.resolved.settle_version(
+        ResolvedVersion(reference="v1.0.0", revision="clock")
+    )
+    return clock
+
+
+def test_a_dependency_is_handed_the_lock_of_the_tree_to_resolve(tmp_path):
+    resolved = []
+    clock, logger = (make_locked(name, state="pending") for name in ("clock", "logger"))
+    pending = make_lock(clock, logger)
+    context = make_walking_context(tmp_path, pending, resolved, made=Lock())
+
+    context.resolve_subtree(declare_settled_clock())
+
+    assert resolved == ["clock"]
+    path = context.get_dependency_pending_lock_path(declare_clock())
+    (handed,) = Lockfile.read(path, is_pending=True).locks
+    assert handed.find_resolving_entry().id == clock.id
+    assert set(handed.entries) == {clock.id, logger.id}
+
+
+def test_a_dependency_is_completed_by_the_lock_it_made(tmp_path):
+    clock, letters = make_locked("clock", state="pending"), make_locked("letters")
+    made = make_lock(letters)
+    made.dependencies = (DependencyArrow(id=letters.id),)
+    made.resolved_for = {"osystem": "linux"}
+    context = make_walking_context(tmp_path, make_lock(clock), [], made=made)
+
+    context.resolve_subtree(declare_settled_clock())
+
+    completed = context.working_lock.entry(clock.id)
+    assert completed.state == ""
+    assert completed.dependencies == made.dependencies
+    assert completed.resolved.conditioned_on == ("osystem",)
+    assert context.working_lock.entry(letters.id) == letters
+
+
+def test_a_dependency_leaving_no_lock_is_refused(tmp_path):
+    pending = make_lock(make_locked("clock", state="pending"))
+    context = make_walking_context(tmp_path, pending, [])
+
+    with pytest.raises(RuntimeError, match="left no lock"):
+        context.resolve_subtree(declare_settled_clock())
+
+
+def test_a_dependency_complete_in_the_tree_is_not_resolved_again(tmp_path):
+    resolved = []
+    context = make_walking_context(tmp_path, make_lock(make_locked("clock")), resolved)
+
+    context.resolve_subtree(declare_clock())
+
+    assert resolved == []
 
 
 def test_a_request_the_lock_does_not_hold_stays_unresolved(monkeypatch):
@@ -2937,7 +3349,7 @@ def test_a_request_the_lock_does_not_hold_stays_unresolved(monkeypatch):
         golem_context.Logs, "info", lambda message: reported.append(message)
     )
 
-    make_settling_context().settle_dependency(dependency, None)
+    make_settling_context().reuse_locked_resolution(dependency, None)
 
     assert queried == []
     assert not dependency.resolved.version
